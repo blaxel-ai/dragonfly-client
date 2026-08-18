@@ -1290,6 +1290,20 @@ dependencies = [
 [[package]]
 name = "dragonfly-api"
 version = "2.3.17"
+dependencies = [
+ "prost 0.14.4",
+ "prost-types",
+ "prost-wkt-types",
+ "serde",
+ "tokio",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "dragonfly-api"
+version = "2.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7028d66ee5591fd6a6ea836e522b12a260b0647c0f6f85ee570e0080ad03494a"
 dependencies = [
@@ -1316,7 +1330,7 @@ dependencies = [
  "clap",
  "console-subscriber",
  "dashmap",
- "dragonfly-api",
+ "dragonfly-api 2.3.17",
  "dragonfly-client-backend",
  "dragonfly-client-config",
  "dragonfly-client-core",
@@ -1387,7 +1401,7 @@ version = "1.5.15"
 dependencies = [
  "async-trait",
  "bytes",
- "dragonfly-api",
+ "dragonfly-api 2.3.17",
  "dragonfly-client-config",
  "dragonfly-client-core",
  "dragonfly-client-util",
@@ -1424,7 +1438,7 @@ dependencies = [
  "bytesize",
  "bytesize-serde",
  "clap",
- "dragonfly-api",
+ "dragonfly-api 2.3.17",
  "dragonfly-client-core",
  "dragonfly-client-util",
  "home",
@@ -1490,7 +1504,7 @@ name = "dragonfly-client-metric"
 version = "1.5.15"
 dependencies = [
  "bytes",
- "dragonfly-api",
+ "dragonfly-api 2.3.17",
  "dragonfly-client-config",
  "dragonfly-client-util",
  "fs2",
@@ -1513,7 +1527,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "dashmap",
- "dragonfly-api",
+ "dragonfly-api 2.3.17 (registry+https://github.com/rust-lang/crates.io-index)",
  "dragonfly-hashring",
  "futures",
  "hex",
@@ -1551,7 +1565,7 @@ dependencies = [
  "crc32fast",
  "criterion",
  "dashmap",
- "dragonfly-api",
+ "dragonfly-api 2.3.17",
  "dragonfly-client-config",
  "dragonfly-client-core",
  "dragonfly-client-metric",
@@ -1586,7 +1600,7 @@ dependencies = [
  "cgroups-rs",
  "crc32fast",
  "dashmap",
- "dragonfly-api",
+ "dragonfly-api 2.3.17",
  "dragonfly-client-core",
  "dragonfly-hashring",
  "fs2",
@@ -5979,6 +5993,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs",
  "socket2 0.6.5",
  "sync_wrapper",
  "tokio",

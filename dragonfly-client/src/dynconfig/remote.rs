@@ -196,27 +196,33 @@ impl Remote {
             return false;
         };
 
-        let client_tls_config = match config.scheduler.load_client_tls_config(&domain_name).await {
-            Ok(client_tls_config) => client_tls_config,
-            Err(err) => {
-                error!(
-                    "load client tls config for scheduler {} failed: {}",
-                    addr, err
-                );
-                return false;
+        let skip_tls_verification = config.scheduler.tls && config.scheduler.skip_tls_verification;
+        let client_tls_config = if skip_tls_verification {
+            None
+        } else {
+            match config.scheduler.load_client_tls_config(&domain_name).await {
+                Ok(client_tls_config) => client_tls_config,
+                Err(err) => {
+                    error!(
+                        "load client tls config for scheduler {} failed: {}",
+                        addr, err
+                    );
+                    return false;
+                }
             }
         };
 
-        let health_client = match HealthClient::new(&addr, client_tls_config).await {
-            Ok(health_client) => health_client,
-            Err(err) => {
-                error!(
-                    "create health client for scheduler {} failed: {}",
-                    addr, err
-                );
-                return false;
-            }
-        };
+        let health_client =
+            match HealthClient::new(&addr, client_tls_config, skip_tls_verification).await {
+                Ok(health_client) => health_client,
+                Err(err) => {
+                    error!(
+                        "create health client for scheduler {} failed: {}",
+                        addr, err
+                    );
+                    return false;
+                }
+            };
 
         match health_client.check().await {
             Ok(resp) if resp.status == ServingStatus::Serving as i32 => true,

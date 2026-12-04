@@ -23,17 +23,25 @@ use dragonfly_api::dfdaemon::v2::{
     download_task_response, DownloadTaskRequest, DownloadTaskStartedResponse,
 };
 use dragonfly_api::errordetails::v2::Backend;
+use dragonfly_api::scheduler::v2::{AnnounceManifestTagRequest, StatManifestTagRequest};
 use dragonfly_client_config::dfdaemon::{Config, Rule};
 use dragonfly_client_core::error::{ErrorType, OrErr};
 use dragonfly_client_core::{Error as ClientError, Result as ClientResult};
 use dragonfly_client_metric::{
-    collect_proxy_request_failure_metrics, collect_proxy_request_started_metrics,
-    collect_proxy_request_via_dfdaemon_metrics,
+    collect_proxy_request_failure_metrics, collect_proxy_request_rate_limited_metrics,
+    collect_proxy_request_started_metrics, collect_proxy_request_via_dfdaemon_metrics,
 };
+use dragonfly_client_storage::metadata;
 use dragonfly_client_util::{
+    digest::{is_blob_digest_url, is_manifest_digest_url, is_manifest_url},
     http::{hashmap_to_headermap, headermap_to_hashmap},
+    id_generator::{repository_revision, ImageIDParameter, TaskIDParameter},
     shutdown,
-    tls::{generate_self_signed_certs_by_ca_cert, generate_simple_self_signed_certs, NoVerifier},
+    tls::{
+        generate_self_signed_certs_by_ca_cert, generate_simple_self_signed_certs, CaCert,
+        NoVerifier,
+    },
+    types::redacted::{redacted_url, RedactedHTTPProxyRequest},
 };
 use futures::TryStreamExt;
 use http_body_util::{combinators::BoxBody, BodyExt, Empty, StreamBody};
@@ -47,7 +55,6 @@ use hyper_util::{
     rt::{tokio::TokioIo, TokioExecutor},
 };
 use leaky_bucket::RateLimiter;
-use rcgen::Certificate;
 use rustls::{RootCertStore, ServerConfig};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -57,7 +64,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Barrier};
 use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, error, info, instrument, Instrument, Span};
+use tracing::{debug, error, info, instrument, warn, Instrument, Span};
 
 pub mod header;
 pub mod query;
@@ -66,6 +73,9 @@ pub mod task;
 /// Supported HTTP protocols, including HTTP/1.1 and HTTP/1.0.
 static SUPPORTED_HTTP_PROTOCOLS: LazyLock<Vec<Vec<u8>>> =
     LazyLock::new(|| vec![b"http/1.1".to_vec(), b"http/1.0".to_vec()]);
+
+/// The default timeout for proxying the request directly to the remote server.
+const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Response type for the proxy server.
 pub type Response = hyper::Response<BoxBody<Bytes, ClientError>>;
@@ -88,7 +98,7 @@ pub struct Proxy {
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
 
     /// CA certificate of the proxy server to sign the self-signed certificate.
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CaCert>>,
 
     /// Request rate limiter of the proxy server.
     request_rate_limiter: Arc<RateLimiter>,
@@ -142,6 +152,15 @@ impl Proxy {
                 .with_no_client_auth(),
         };
 
+        // Initialize the connectors with the connect timeout.
+        let mut http_connector = HttpConnector::new();
+        http_connector.set_connect_timeout(Some(DEFAULT_PROXY_TIMEOUT));
+        http_connector.set_keepalive(Some(Duration::from_secs(90)));
+
+        let mut https_connector = HttpConnector::new();
+        https_connector.set_connect_timeout(Some(DEFAULT_PROXY_TIMEOUT));
+        https_connector.enforce_http(false);
+
         let mut proxy = Self {
             config: config.clone(),
             task: task.clone(),
@@ -149,13 +168,13 @@ impl Proxy {
             http_client: Client::builder(TokioExecutor::new())
                 .http1_preserve_header_case(true)
                 .http1_title_case_headers(true)
-                .build_http(),
+                .build(http_connector),
             https_client: Client::builder(TokioExecutor::new()).build(
                 hyper_rustls::HttpsConnectorBuilder::new()
                     .with_tls_config(client_config_builder)
                     .https_or_http()
                     .enable_http1()
-                    .build(),
+                    .wrap_connector(https_connector),
             ),
             server_ca_cert: Arc::new(None),
             request_rate_limiter: Arc::new(
@@ -164,7 +183,7 @@ impl Proxy {
                     .refill(config.proxy.server.request_rate_limit as usize)
                     .max(config.proxy.server.request_rate_limit as usize)
                     .interval(Duration::from_secs(1))
-                    .fair(false)
+                    .fair(true)
                     .build(),
             ),
             dynconfig,
@@ -213,7 +232,7 @@ impl Proxy {
             http_client: Client<HttpConnector, hyper::body::Incoming>,
             https_client:
                 Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-            server_ca_cert: Arc<Option<Certificate>>,
+            server_ca_cert: Arc<Option<CaCert>>,
             request_rate_limiter: Arc<RateLimiter>,
             dynconfig: Arc<Dynconfig>,
         }
@@ -235,8 +254,25 @@ impl Proxy {
             // Wait for a client connection.
             tokio::select! {
                 tcp_accepted = listener.accept() => {
-                    // A new client connection has been established.
-                    let (tcp, remote_address) = tcp_accepted?;
+                    // A new client connection has been established. An
+                    // accept error is the connection's, not the proxy's: log
+                    // it and keep listening rather than end dfdaemon (a
+                    // server that returns an error makes dfdaemon exit); the
+                    // pause keeps a repeating one (EMFILE) from spinning.
+                    let (tcp, remote_address) = match tcp_accepted {
+                        Ok(accepted) => accepted,
+                        Err(err) => {
+                            error!("failed to accept proxy connection: {}", err);
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+
+                    // Disable Nagle so the short tail segment of each response is sent
+                    // immediately instead of waiting for the in-flight data to be acked.
+                    tcp.set_nodelay(true).unwrap_or_else(|err| {
+                        warn!("set nodelay for {} failed: {}", remote_address, err);
+                    });
 
                     // Spawn a task to handle the connection.
                     let io = TokioIo::new(tcp);
@@ -285,23 +321,30 @@ pub async fn handler(
     request: Request<hyper::body::Incoming>,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CaCert>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
     remote_ip: std::net::IpAddr,
 ) -> ClientResult<Response> {
     // Span record the url and method.
-    Span::current().record("url", request.uri().to_string().as_str());
+    Span::current().record("url", redacted_url(&request.uri().to_string()));
     Span::current().record("method", request.method().as_str());
     Span::current().record("remote_ip", remote_ip.to_string().as_str());
 
     // Record the proxy request started metrics. The metrics will be recorded
     // when the request is kept alive.
-    collect_proxy_request_started_metrics();
+    collect_proxy_request_started_metrics(
+        request
+            .uri()
+            .scheme_str()
+            .unwrap_or(http::uri::Scheme::HTTP.as_str()),
+        request.method().as_str(),
+    );
 
     // If the request rate limit is exceeded, return a 429 Too Many Requests
     // response to the client.
     if !request_rate_limiter.try_acquire(1) {
+        collect_proxy_request_rate_limited_metrics();
         error!("proxy request rate limit exceeded");
         return Ok(make_error_response(
             header::ErrorType::Proxy,
@@ -402,7 +445,7 @@ pub async fn registry_mirror_https_handler(
     remote_ip: std::net::IpAddr,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CaCert>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<Response> {
@@ -436,8 +479,8 @@ pub async fn http_handler(
     if let Some(basic_auth) = config.proxy.server.basic_auth.as_ref() {
         match basic_auth.credentials().verify(request.headers()) {
             Ok(_) => {}
-            Err(ClientError::Unauthorized) => {
-                error!("basic auth failed");
+            Err(err @ ClientError::Unauthorized) => {
+                error!("basic auth failed: {}", err);
                 return Ok(make_error_response(
                     header::ErrorType::Proxy,
                     http::StatusCode::UNAUTHORIZED,
@@ -455,6 +498,22 @@ pub async fn http_handler(
         }
     }
 
+    // If the manifest tag cache is enabled and the request is a HEAD request for the
+    // manifest referenced by the tag, proxy the request via the scheduler.
+    if config.proxy.manifest_tag_cache.enable && request.method() == Method::HEAD {
+        let url = request.uri().to_string();
+        if is_manifest_url(&url) && !is_manifest_digest_url(&url) {
+            return proxy_head_manifest_tag_via_scheduler(
+                task,
+                url,
+                request,
+                http_client,
+                https_client,
+            )
+            .await;
+        }
+    }
+
     // If find the matching rule, proxy the request via the dfdaemon.
     // Only GET requests are routed to P2P; other methods (HEAD/PUT/POST/DELETE)
     // fall through to direct proxy to avoid data loss.
@@ -466,16 +525,31 @@ pub async fn http_handler(
         if request.method() == Method::GET {
             info!(
                 "proxy HTTP request via dfdaemon by rule config: {:?}",
-                request
+                RedactedHTTPProxyRequest(&request)
             );
 
             return proxy_via_dfdaemon(config.clone(), task, dynconfig, rule, request, remote_ip)
                 .await;
         }
 
+        // If the request is a HEAD request, proxy the request directly to the remote server,
+        // and respond with the task metadata if the remote server is unavailable.
+        if request.method() == Method::HEAD {
+            return proxy_head_via_dfdaemon(
+                config.clone(),
+                task,
+                rule,
+                request,
+                remote_ip,
+                http_client,
+                https_client,
+            )
+            .await;
+        }
+
         debug!(
             "proxy HTTP request bypassing dfdaemon for non-GET method: {:?}",
-            request
+            RedactedHTTPProxyRequest(&request)
         );
     }
 
@@ -484,7 +558,7 @@ pub async fn http_handler(
     if header::get_use_p2p(request.headers()) {
         info!(
             "proxy HTTP request via dfdaemon by X-Dragonfly-Use-P2P header: {:?}",
-            request
+            RedactedHTTPProxyRequest(&request)
         );
 
         if request.method() == Method::GET {
@@ -501,14 +575,14 @@ pub async fn http_handler(
 
         debug!(
             "proxy HTTP request bypassing dfdaemon for non-GET method: {:?}",
-            request
+            RedactedHTTPProxyRequest(&request)
         );
     }
 
     if request.uri().scheme().cloned() == Some(http::uri::Scheme::HTTPS) {
         info!(
             "proxy HTTPS request directly to remote server: {:?}",
-            request
+            RedactedHTTPProxyRequest(&request)
         );
 
         return proxy_via_https(request, https_client).await;
@@ -516,7 +590,7 @@ pub async fn http_handler(
 
     info!(
         "proxy HTTP request directly to remote server: {:?}",
-        request
+        RedactedHTTPProxyRequest(&request)
     );
 
     return proxy_via_http(request, http_client).await;
@@ -532,11 +606,14 @@ pub async fn https_handler(
     remote_ip: std::net::IpAddr,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CaCert>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<Response> {
-    debug!("handle HTTPS request: {:?}", request);
+    debug!(
+        "handle HTTPS request: {:?}",
+        RedactedHTTPProxyRequest(&request)
+    );
 
     // Proxy the request directly  to the remote server.
     if let Some(host) = request.uri().host() {
@@ -591,7 +668,7 @@ async fn upgraded_tunnel(
     remote_ip: std::net::IpAddr,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CaCert>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<()> {
@@ -672,15 +749,24 @@ pub async fn upgraded_handler(
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<Response> {
     // Span record the url and method.
-    Span::current().record("url", request.uri().to_string().as_str());
+    Span::current().record("url", redacted_url(&request.uri().to_string()));
     Span::current().record("method", request.method().as_str());
     Span::current().record("remote_ip", remote_ip.to_string().as_str());
+
+    // Record the proxy request started metrics. Every request sent inside the
+    // HTTPS tunnel is counted here, the CONNECT request that established the
+    // tunnel is counted in handler().
+    collect_proxy_request_started_metrics(
+        http::uri::Scheme::HTTPS.as_str(),
+        request.method().as_str(),
+    );
 
     // HTTPS requests are tunneled over a single upgraded connection, so a
     // per-connection check is not enough. The rate limit must be enforced on
     // every request. If the limit is exceeded, return 429 Too Many Requests
     // to the client.
     if !request_rate_limiter.try_acquire(1) {
+        collect_proxy_request_rate_limited_metrics();
         error!("proxy request rate limit exceeded");
         return Ok(make_error_response(
             header::ErrorType::Proxy,
@@ -693,7 +779,8 @@ pub async fn upgraded_handler(
     if let Some(basic_auth) = config.proxy.server.basic_auth.as_ref() {
         match basic_auth.credentials().verify(request.headers()) {
             Ok(_) => {}
-            Err(ClientError::Unauthorized) => {
+            Err(err @ ClientError::Unauthorized) => {
+                error!("basic auth failed: {}", err);
                 return Ok(make_error_response(
                     header::ErrorType::Proxy,
                     http::StatusCode::UNAUTHORIZED,
@@ -729,6 +816,22 @@ pub async fn upgraded_handler(
             .or_err(ErrorType::ParseError)?;
     }
 
+    // If the manifest tag cache is enabled and the request is a HEAD request for the
+    // manifest referenced by the tag, proxy the request via the scheduler.
+    if config.proxy.manifest_tag_cache.enable && request.method() == Method::HEAD {
+        let url = request.uri().to_string();
+        if is_manifest_url(&url) && !is_manifest_digest_url(&url) {
+            return proxy_head_manifest_tag_via_scheduler(
+                task,
+                url,
+                request,
+                http_client,
+                https_client,
+            )
+            .await;
+        }
+    }
+
     // If find the matching rule, proxy the request via the dfdaemon.
     // Only GET requests are routed to P2P; other methods (HEAD/PUT/POST/DELETE)
     // fall through to direct proxy to avoid data loss.
@@ -740,16 +843,31 @@ pub async fn upgraded_handler(
         if request.method() == Method::GET {
             info!(
                 "proxy HTTPS request via dfdaemon by rule config: {:?}",
-                request,
+                RedactedHTTPProxyRequest(&request),
             );
 
             return proxy_via_dfdaemon(config.clone(), task, dynconfig, rule, request, remote_ip)
                 .await;
         }
 
+        // If the request is a HEAD request, proxy the request directly to the remote server,
+        // and respond with the task metadata if the remote server is unavailable.
+        if request.method() == Method::HEAD {
+            return proxy_head_via_dfdaemon(
+                config.clone(),
+                task,
+                rule,
+                request,
+                remote_ip,
+                http_client,
+                https_client,
+            )
+            .await;
+        }
+
         debug!(
             "proxy HTTPS request bypassing dfdaemon for non-GET method: {:?}",
-            request,
+            RedactedHTTPProxyRequest(&request),
         );
     }
 
@@ -759,7 +877,7 @@ pub async fn upgraded_handler(
         if request.method() == Method::GET {
             info!(
                 "proxy HTTP request via dfdaemon by X-Dragonfly-Use-P2P header: {:?}",
-                request,
+                RedactedHTTPProxyRequest(&request),
             );
 
             return proxy_via_dfdaemon(
@@ -775,14 +893,14 @@ pub async fn upgraded_handler(
 
         debug!(
             "proxy HTTPS request bypassing dfdaemon for non-GET method: {:?}",
-            request,
+            RedactedHTTPProxyRequest(&request),
         );
     }
 
     if request.uri().scheme().cloned() == Some(http::uri::Scheme::HTTPS) {
         info!(
             "proxy HTTPS request directly to remote server: {:?}",
-            request,
+            RedactedHTTPProxyRequest(&request),
         );
 
         return proxy_via_https(request, https_client).await;
@@ -790,7 +908,7 @@ pub async fn upgraded_handler(
 
     info!(
         "proxy HTTP request directly to remote server: {:?}",
-        request,
+        RedactedHTTPProxyRequest(&request),
     );
 
     return proxy_via_http(request, http_client).await;
@@ -811,13 +929,13 @@ async fn proxy_via_dfdaemon(
 
     // Make the download task request.
     let download_task_request =
-        match make_download_task_request(config.clone(), rule, request, remote_ip) {
+        match make_download_task_request(config.clone(), rule, &request, remote_ip) {
             Ok(download_task_request) => download_task_request,
             Err(err) => {
                 error!("make download task request failed: {}", err);
                 return Ok(make_error_response(
                     header::ErrorType::Proxy,
-                    http::StatusCode::INTERNAL_SERVER_ERROR,
+                    http::StatusCode::BAD_REQUEST,
                     None,
                 ));
             }
@@ -833,8 +951,8 @@ async fn proxy_via_dfdaemon(
     .await
     {
         Ok(out_stream) => out_stream,
-        Err(ClientError::PermissionDenied) => {
-            error!("download task rejected by blocklist policy");
+        Err(err @ ClientError::PermissionDenied) => {
+            error!("download task rejected by blocklist policy: {}", err);
             return Ok(make_error_response(
                 header::ErrorType::Proxy,
                 http::StatusCode::FORBIDDEN,
@@ -848,6 +966,30 @@ async fn proxy_via_dfdaemon(
                 err.status_code
                     .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR),
                 err.header.clone(),
+            ));
+        }
+        Err(err @ ClientError::NoSpace(_)) => {
+            error!("download task failed: {}", err);
+            return Ok(make_error_response(
+                header::ErrorType::Dfdaemon,
+                http::StatusCode::INSUFFICIENT_STORAGE,
+                None,
+            ));
+        }
+        Err(err @ (ClientError::InvalidContentLength | ClientError::InvalidPieceLength)) => {
+            error!("download task failed: {}", err);
+            return Ok(make_error_response(
+                header::ErrorType::Dfdaemon,
+                http::StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+            ));
+        }
+        Err(err @ (ClientError::InvalidParameter | ClientError::InvalidURI(_))) => {
+            error!("download task failed: {}", err);
+            return Ok(make_error_response(
+                header::ErrorType::Dfdaemon,
+                http::StatusCode::BAD_REQUEST,
+                None,
             ));
         }
         Err(err) => {
@@ -924,7 +1066,9 @@ async fn proxy_via_dfdaemon(
                 );
             }
             // If the task is already prefetched, ignore the error.
-            Err(ClientError::InvalidState(_)) => debug!("task is already prefetched"),
+            Err(err @ ClientError::InvalidState(_)) => {
+                debug!("task is already prefetched: {}", err)
+            }
             Err(err) => {
                 error!("prefetch task started: {}", err);
             }
@@ -1155,6 +1299,244 @@ async fn proxy_via_dfdaemon(
     }
 }
 
+/// Proxies the HEAD request via the dfdaemon. It proxies the request directly to the
+/// remote server first, and responds with the task metadata from the local storage or
+/// the parents if the remote server is unavailable and the request is for the blob or
+/// the manifest referenced by the digest.
+#[instrument(skip_all)]
+async fn proxy_head_via_dfdaemon(
+    config: Arc<Config>,
+    task_manager: Arc<Task>,
+    rule: &Rule,
+    request: Request<hyper::body::Incoming>,
+    remote_ip: std::net::IpAddr,
+    http_client: Client<HttpConnector, hyper::body::Incoming>,
+    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+) -> ClientResult<Response> {
+    // If the request is for the blob or the manifest referenced by the digest, respond
+    // with the task metadata if the remote server is unavailable.
+    let url = request.uri().to_string();
+    if is_blob_digest_url(&url) || is_manifest_digest_url(&url) {
+        // Make the download task request.
+        let download_task_request =
+            match make_download_task_request(config, rule, &request, remote_ip) {
+                Ok(download_task_request) => download_task_request,
+                Err(err) => {
+                    error!("make download task request failed: {}", err);
+                    return Ok(make_error_response(
+                        header::ErrorType::Proxy,
+                        http::StatusCode::BAD_REQUEST,
+                        None,
+                    ));
+                }
+            };
+
+        // Proxy the request directly to the remote server.
+        let response = if request.uri().scheme().cloned() == Some(http::uri::Scheme::HTTPS) {
+            proxy_via_https(request, https_client).await
+        } else {
+            proxy_via_http(request, http_client).await
+        };
+
+        // If the remote server is available, return the response directly.
+        if response
+            .as_ref()
+            .is_ok_and(|response| !response.status().is_server_error())
+        {
+            return response;
+        }
+
+        // Get the download from the request.
+        let Some(download) = &download_task_request.download else {
+            error!("missing download");
+            return Err(ClientError::InvalidParameter);
+        };
+
+        // Generate the task id, it is the same as the task id of the GET request.
+        let task_id = match task_manager.id_generator.task_id(
+            if let Some(content) = download.content_for_calculating_task_id.clone() {
+                TaskIDParameter::Content(content)
+            } else if download.enable_task_id_based_blob_digest && is_blob_digest_url(&download.url)
+            {
+                TaskIDParameter::BlobDigestBased(download.url.clone())
+            } else if download.enable_task_id_based_blob_digest
+                && is_manifest_digest_url(&download.url)
+            {
+                TaskIDParameter::ManifestDigestBased(download.url.clone())
+            } else {
+                TaskIDParameter::URLBased {
+                    url: download.url.clone(),
+                    piece_length: download.piece_length,
+                    tag: download.tag.clone(),
+                    application: download.application.clone(),
+                    filtered_query_params: download.filtered_query_params.clone(),
+                    revision: repository_revision(download),
+                }
+            },
+        ) {
+            Ok(task_id) => task_id,
+            Err(err) => {
+                error!("generate task id failed: {}", err);
+                return response;
+            }
+        };
+
+        // Get the task from the local storage. If the content length is unknown, stat
+        // the task from the parents.
+        let task = match task_manager.get(task_id.as_str()) {
+            Ok(Some(task)) if task.content_length.is_some() => Ok(task),
+            _ => {
+                info!("remote server is unavailable, stat task from parents");
+                task_manager
+                    .stat_from_parents(task_id.as_str())
+                    .await
+                    .inspect_err(|err| warn!("stat task from parents failed: {}", err))
+            }
+        };
+
+        // If the content length of the task is unknown, return the response of the
+        // remote server.
+        let Ok(metadata::Task {
+            content_length: Some(content_length),
+            response_header,
+            ..
+        }) = task
+        else {
+            return response;
+        };
+
+        // Construct the response by the response header and the content length of the task.
+        info!("remote server is unavailable, respond with the task metadata");
+        let mut response = Response::new(empty());
+        *response.headers_mut() = hashmap_to_headermap(&response_header)?;
+        response
+            .headers_mut()
+            .insert(reqwest::header::CONTENT_LENGTH, content_length.into());
+
+        return Ok(response);
+    }
+
+    // Proxy the request directly to the remote server.
+    if request.uri().scheme().cloned() == Some(http::uri::Scheme::HTTPS) {
+        return proxy_via_https(request, https_client).await;
+    }
+
+    proxy_via_http(request, http_client).await
+}
+
+/// Proxies the HEAD request for the manifest referenced by the tag via the scheduler. It
+/// responds with the image manifest announced to the scheduler first. If the scheduler
+/// does not have it, it proxies the request directly to the remote server, and announces
+/// the image manifest that the tag is resolved to by the remote server to the scheduler.
+#[instrument(skip_all)]
+async fn proxy_head_manifest_tag_via_scheduler(
+    task_manager: Arc<Task>,
+    url: String,
+    request: Request<hyper::body::Incoming>,
+    http_client: Client<HttpConnector, hyper::body::Incoming>,
+    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+) -> ClientResult<Response> {
+    let reference = match task_manager
+        .id_generator
+        .image_reference(ImageIDParameter::ManifestURLBased(url))
+    {
+        Ok(reference) => reference,
+        Err(err) => {
+            error!("get image reference failed: {}", err);
+            return Ok(make_error_response(
+                header::ErrorType::Proxy,
+                http::StatusCode::BAD_REQUEST,
+                None,
+            ));
+        }
+    };
+
+    let host_id = task_manager.id_generator.host_id();
+    match task_manager
+        .scheduler_client
+        .stat_manifest_tag(StatManifestTagRequest {
+            host_id: host_id.clone(),
+            reference: reference.clone(),
+        })
+        .await
+    {
+        Ok(manifest_tag) => {
+            info!("respond with the manifest tag from scheduler");
+            let mut response = Response::new(empty());
+            let header = response.headers_mut();
+            header.insert(
+                header::DOCKER_CONTENT_DIGEST_HEADER,
+                manifest_tag.digest.parse().or_err(ErrorType::ParseError)?,
+            );
+            header.insert(
+                reqwest::header::CONTENT_TYPE,
+                manifest_tag
+                    .media_type
+                    .parse()
+                    .or_err(ErrorType::ParseError)?,
+            );
+            header.insert(
+                reqwest::header::CONTENT_LENGTH,
+                manifest_tag.content_length.into(),
+            );
+
+            return Ok(response);
+        }
+        Err(ClientError::TonicStatus(status)) if status.code() == tonic::Code::NotFound => {
+            info!("manifest tag not found in scheduler, proxy to the remote server");
+        }
+        Err(err) => warn!("stat manifest tag from scheduler failed: {}", err),
+    }
+
+    // Proxy the request directly to the remote server.
+    let response = if request.uri().scheme().cloned() == Some(http::uri::Scheme::HTTPS) {
+        proxy_via_https(request, https_client).await
+    } else {
+        proxy_via_http(request, http_client).await
+    };
+
+    // Announce the image manifest that the tag is resolved to by the remote server to the
+    // scheduler.
+    if let Ok(remote_response) = &response {
+        if remote_response.status().is_success() {
+            let header = remote_response.headers();
+            if let (Some(digest), Some(media_type), Some(content_length)) = (
+                header::get_docker_content_digest(header),
+                header::get_content_type(header),
+                header::get_content_length(header),
+            ) {
+                let request = AnnounceManifestTagRequest {
+                    host_id,
+                    reference,
+                    digest: digest.to_string(),
+                    media_type,
+                    content_length,
+                };
+                let scheduler_client = task_manager.scheduler_client.clone();
+                tokio::spawn(
+                    async move {
+                        if let Err(err) = scheduler_client.announce_manifest_tag(request).await {
+                            warn!("announce manifest tag failed: {}", err);
+                        }
+                    }
+                    .in_current_span(),
+                );
+            } else {
+                warn!(
+                    "manifest tag is not announced, the response header does not resolve the tag"
+                );
+            }
+        } else {
+            warn!(
+                "manifest tag is not announced, the remote server responds with status {}",
+                remote_response.status()
+            );
+        }
+    }
+
+    response
+}
+
 /// Proxies the HTTP request directly to the remote server.
 #[instrument(level = "debug", skip_all)]
 async fn proxy_via_http(
@@ -1265,7 +1647,7 @@ fn make_registry_mirror_request(
 fn make_download_task_request(
     config: Arc<Config>,
     rule: &Rule,
-    request: Request<hyper::body::Incoming>,
+    request: &Request<hyper::body::Incoming>,
     remote_ip: std::net::IpAddr,
 ) -> ClientResult<DownloadTaskRequest> {
     let header = request.headers();
@@ -1304,6 +1686,8 @@ fn make_download_task_request(
             output_path: header::get_output_path(header),
             timeout: None,
             need_back_to_source: false,
+            scheduling_policy: header::get_scheduling_policy(header, rule.scheduling_policy.into())
+                as i32,
             disable_back_to_source: config.proxy.disable_back_to_source,
             certificate_chain: Vec::new(),
             prefetch: need_prefetch(&config, header),
@@ -1311,7 +1695,6 @@ fn make_download_task_request(
             hdfs: None,
             hugging_face: None,
             model_scope: None,
-            // ponytail: the client has no OpenCSG backend, the field is accepted and ignored.
             open_csg: None,
             is_prefetch: false,
             need_piece_content: false,
@@ -1331,6 +1714,7 @@ fn make_download_task_request(
                     .enable_task_id_based_blob_digest,
             ),
             metadata_only: false,
+            image: None,
         }),
     })
 }
@@ -1470,4 +1854,282 @@ fn empty() -> BoxBody<Bytes, ClientError> {
     Empty::<Bytes>::new()
         .map_err(|never| match never {})
         .boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::type_complexity)]
+
+    use super::*;
+    use dragonfly_api::common::v2::Range;
+    use regex::Regex;
+
+    #[test]
+    fn find_matching_rule_returns_the_first_match_ignoring_query_and_fragment() {
+        let test_cases = vec![
+            (None, "http://example.com/v2/blobs/sha256:abc", None),
+            (
+                Some(vec!["^http://other\\.com/.*"]),
+                "http://example.com/v2/blobs/sha256:abc",
+                None,
+            ),
+            (
+                Some(vec![".*", "^http://example\\.com/.*"]),
+                "http://example.com/v2/blobs/sha256:abc",
+                Some(".*"),
+            ),
+            (
+                Some(vec!["ns=docker\\.io"]),
+                "http://example.com/v2/blobs/sha256:abc?ns=docker.io",
+                None,
+            ),
+            (
+                Some(vec!["#layer"]),
+                "http://example.com/v2/blobs/sha256:abc#layer",
+                None,
+            ),
+            (
+                Some(vec!["^http://example\\.com/v2/blobs/sha256:abc$"]),
+                "http://example.com/v2/blobs/sha256:abc?ns=docker.io#layer",
+                Some("^http://example\\.com/v2/blobs/sha256:abc$"),
+            ),
+        ];
+
+        for (regexes, url, expected) in test_cases {
+            let rules: Option<Vec<Rule>> = regexes.map(|regexes| {
+                regexes
+                    .into_iter()
+                    .map(|regex| Rule {
+                        regex: Regex::new(regex).unwrap(),
+                        ..Default::default()
+                    })
+                    .collect()
+            });
+            let matched = find_matching_rule(rules.as_deref(), url::Url::parse(url).unwrap());
+            assert_eq!(matched.map(|rule| rule.regex.as_str()), expected);
+        }
+    }
+
+    #[test]
+    fn make_download_url_applies_tls_and_redirect() {
+        let test_cases: Vec<(&str, bool, Option<&str>, fn(ClientResult<String>))> = vec![
+            ("http://example.com/path?x=1", false, None, |result| {
+                assert_eq!(result.unwrap(), "http://example.com/path?x=1");
+            }),
+            ("http://example.com/path", true, None, |result| {
+                assert_eq!(result.unwrap(), "https://example.com/path");
+            }),
+            (
+                "http://example.com/path",
+                false,
+                Some("mirror.example.com"),
+                |result| {
+                    assert_eq!(result.unwrap(), "http://mirror.example.com/path");
+                },
+            ),
+            (
+                "http://example.com/path",
+                true,
+                Some("mirror.example.com:8443"),
+                |result| {
+                    assert_eq!(result.unwrap(), "https://mirror.example.com:8443/path");
+                },
+            ),
+            (
+                "http://example.com/path",
+                false,
+                Some("bad host"),
+                |result| {
+                    assert!(matches!(
+                        result,
+                        Err(ClientError::ExternalError(err)) if err.etype == ErrorType::ParseError
+                    ));
+                },
+            ),
+        ];
+
+        for (uri, use_tls, redirect, expect) in test_cases {
+            let uri = uri.parse::<hyper::Uri>().unwrap();
+            expect(make_download_url(&uri, use_tls, redirect));
+        }
+    }
+
+    #[test]
+    fn need_prefetch_requires_a_range_header_and_prefers_the_prefetch_header() {
+        let test_cases = vec![
+            (true, vec![], false),
+            (
+                true,
+                vec![(header::DRAGONFLY_PREFETCH_HEADER, "true")],
+                false,
+            ),
+            (
+                false,
+                vec![
+                    ("range", "bytes=0-1023"),
+                    (header::DRAGONFLY_PREFETCH_HEADER, "true"),
+                ],
+                true,
+            ),
+            (
+                true,
+                vec![
+                    ("range", "bytes=0-1023"),
+                    (header::DRAGONFLY_PREFETCH_HEADER, "false"),
+                ],
+                false,
+            ),
+            (true, vec![("range", "bytes=0-1023")], true),
+            (false, vec![("range", "bytes=0-1023")], false),
+        ];
+
+        for (prefetch, pairs, expected) in test_cases {
+            let mut config = Config::default();
+            config.proxy.prefetch = prefetch;
+            let headers: http::HeaderMap = pairs
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                        http::HeaderValue::from_str(value).unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(need_prefetch(&config, &headers), expected);
+        }
+    }
+
+    #[test]
+    fn make_response_headers_adds_range_and_finished_headers() {
+        let test_cases: Vec<(Option<Range>, bool, fn(&hyper::header::HeaderMap))> = vec![
+            (
+                Some(Range {
+                    start: 100,
+                    length: 50,
+                }),
+                false,
+                |headers| {
+                    assert_eq!(
+                        headers.get(reqwest::header::CONTENT_RANGE).unwrap(),
+                        "bytes 100-149/1000"
+                    );
+                    assert_eq!(headers.get(reqwest::header::CONTENT_LENGTH).unwrap(), "50");
+                    assert!(!headers.contains_key(header::DRAGONFLY_TASK_DOWNLOAD_FINISHED_HEADER));
+                },
+            ),
+            (None, false, |headers| {
+                assert!(!headers.contains_key(reqwest::header::CONTENT_RANGE));
+                assert!(!headers.contains_key(reqwest::header::CONTENT_LENGTH));
+                assert!(!headers.contains_key(header::DRAGONFLY_TASK_DOWNLOAD_FINISHED_HEADER));
+            }),
+            (None, true, |headers| {
+                assert_eq!(
+                    headers
+                        .get(header::DRAGONFLY_TASK_DOWNLOAD_FINISHED_HEADER)
+                        .unwrap(),
+                    "true"
+                );
+            }),
+        ];
+
+        for (range, is_finished, expect) in test_cases {
+            let response = DownloadTaskStartedResponse {
+                content_length: 1000,
+                range,
+                response_header: HashMap::from([(
+                    "content-type".to_string(),
+                    "text/plain".to_string(),
+                )]),
+                is_finished,
+                ..Default::default()
+            };
+            let headers =
+                make_response_headers("task-id", "127.0.0.1".parse().unwrap(), &response).unwrap();
+            assert_eq!(
+                headers.get(header::DRAGONFLY_TASK_ID_HEADER).unwrap(),
+                "task-id"
+            );
+            assert_eq!(
+                headers.get(header::DRAGONFLY_SERVER_IP_HEADER).unwrap(),
+                "127.0.0.1"
+            );
+            assert_eq!(
+                headers.get(reqwest::header::CONTENT_TYPE).unwrap(),
+                "text/plain"
+            );
+
+            expect(&headers);
+        }
+    }
+
+    #[test]
+    fn make_response_headers_rejects_an_invalid_response_header_name() {
+        let response = DownloadTaskStartedResponse {
+            response_header: HashMap::from([("bad header".to_string(), "value".to_string())]),
+            ..Default::default()
+        };
+
+        let result = make_response_headers("task-id", "127.0.0.1".parse().unwrap(), &response);
+        assert!(matches!(
+            result,
+            Err(ClientError::ExternalError(err)) if err.etype == ErrorType::ParseError
+        ));
+    }
+
+    #[test]
+    fn make_error_response_sets_status_and_error_type_over_extra_headers() {
+        let test_cases: Vec<(
+            header::ErrorType,
+            http::StatusCode,
+            Option<Vec<(&str, &str)>>,
+            fn(&http::HeaderMap),
+        )> = vec![
+            (
+                header::ErrorType::Backend,
+                http::StatusCode::BAD_GATEWAY,
+                None,
+                |headers| assert_eq!(headers.len(), 1),
+            ),
+            (
+                header::ErrorType::Proxy,
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                Some(vec![("retry-after", "1")]),
+                |headers| {
+                    assert_eq!(headers.len(), 2);
+                    assert_eq!(headers.get("retry-after").unwrap(), "1");
+                },
+            ),
+            (
+                header::ErrorType::Dfdaemon,
+                http::StatusCode::NOT_FOUND,
+                Some(vec![(header::DRAGONFLY_ERROR_TYPE_HEADER, "proxy")]),
+                |headers| assert_eq!(headers.len(), 1),
+            ),
+        ];
+
+        for (error_type, status, extra, expect) in test_cases {
+            let extra: Option<http::HeaderMap> = extra.map(|extra| {
+                extra
+                    .into_iter()
+                    .map(|(name, value)| {
+                        (
+                            http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                            http::HeaderValue::from_str(value).unwrap(),
+                        )
+                    })
+                    .collect()
+            });
+            let response = make_error_response(error_type, status, extra);
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::DRAGONFLY_ERROR_TYPE_HEADER)
+                    .unwrap(),
+                error_type.as_str()
+            );
+
+            expect(response.headers());
+        }
+    }
 }

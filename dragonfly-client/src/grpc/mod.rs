@@ -79,6 +79,9 @@ pub const INITIAL_CONNECTION_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 /// The buffer size for download gRPC stream messages.
 pub const DOWNLOAD_STREAM_BUFFER_SIZE: usize = 12;
 
+/// The page size for GRPC list requests.
+pub const PAGE_SIZE: i32 = 3;
+
 /// Connects to an endpoint over TLS, over TLS without certificate verification,
 /// or in cleartext.
 pub async fn connect_channel(

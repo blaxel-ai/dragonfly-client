@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{cmp::min, fmt::Write};
 use tokio::fs::{self, OpenOptions};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter, SeekFrom};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tracing::{debug, error, info};
 use url::Url;
 
@@ -191,10 +191,6 @@ pub struct ExportCommand {
     )]
     console: bool,
 }
-
-/// The buffer size used for transferring data from dfdaemon to dfget when
-/// `--transfer-from-dfdaemon` is enabled.
-const TRANSFER_WRITE_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 
 /// Implement the execute for ExportCommand.
 impl ExportCommand {
@@ -389,7 +385,7 @@ impl ExportCommand {
                     error!("open file {:?} failed: {}", self.output, err);
                 })?;
 
-            Some(BufWriter::with_capacity(TRANSFER_WRITE_BUFFER_SIZE, f))
+            Some(f)
         } else {
             None
         };
@@ -424,7 +420,7 @@ impl ExportCommand {
                             response,
                         )) => {
                             if let Some(f) = &f {
-                                if let Err(err) = fallocate(f.get_ref(), response.content_length).await {
+                                if let Err(err) = fallocate(f, response.content_length).await {
                                     error!("fallocate {:?} failed: {}", self.output, err);
                                     fs::remove_file(&self.output).await.inspect_err(|err| {
                                         error!("remove file {:?} failed: {}", self.output, err);
@@ -577,5 +573,66 @@ impl ExportCommand {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn validate_args_checks_output() {
+        let tempdir = tempdir().unwrap();
+        let dir = tempdir.path().to_str().unwrap();
+        let new_file = format!("{dir}/new.txt");
+        let existing_file = format!("{dir}/existing.txt");
+        let missing_dir = format!("{dir}/missing");
+        let file_in_missing_dir = format!("{missing_dir}/missing.txt");
+        std::fs::File::create(&existing_file).unwrap();
+
+        let test_cases: Vec<(Vec<&str>, Result<()>)> = vec![
+            (
+                vec!["s3://bucket/key", "--output", new_file.as_str()],
+                Ok(()),
+            ),
+            (
+                vec![
+                    "s3://bucket/key",
+                    "--output",
+                    existing_file.as_str(),
+                    "--overwrite",
+                ],
+                Ok(()),
+            ),
+            (
+                vec!["s3://bucket/key", "--output", file_in_missing_dir.as_str()],
+                Err(Error::ValidationError(format!(
+                    "output path {missing_dir} is not a directory"
+                ))),
+            ),
+            (
+                vec!["s3://bucket/key", "--output", existing_file.as_str()],
+                Err(Error::ValidationError(format!(
+                    "output path {existing_file} is already exist"
+                ))),
+            ),
+            (
+                vec!["s3://bucket/key", "--output", "/"],
+                Err(Error::ValidationError(
+                    "output path / is not exist".to_string(),
+                )),
+            ),
+        ];
+
+        for (argv, expected) in test_cases {
+            let command =
+                ExportCommand::parse_from(std::iter::once("dfstore").chain(argv.iter().copied()));
+            let result = command.validate_args();
+            assert_eq!(
+                result.map_err(|err| err.to_string()),
+                expected.map_err(|err| err.to_string())
+            );
+        }
     }
 }

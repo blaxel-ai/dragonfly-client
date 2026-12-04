@@ -16,13 +16,16 @@
 
 use super::*;
 use chrono::Utc;
-use dragonfly_api::common::v2::{Hdfs, HuggingFace, ModelScope, ObjectStorage, Range, TrafficType};
+use dragonfly_api::common::v2::{
+    Hdfs, HuggingFace, ModelScope, ObjectStorage, OpenCsg, Range, TrafficType,
+};
 use dragonfly_client_backend::{BackendFactory, GetRequest};
 use dragonfly_client_config::dfdaemon::Config;
 use dragonfly_client_core::{error::BackendError, Error, Result};
 use dragonfly_client_metric::{
     collect_backend_request_failure_metrics, collect_backend_request_finished_metrics,
-    collect_backend_request_started_metrics, collect_download_piece_traffic_metrics,
+    collect_backend_request_started_metrics, collect_download_piece_duration_metrics,
+    collect_download_piece_traffic_metrics,
 };
 use dragonfly_client_storage::{io::RangeReader, metadata, Storage};
 use dragonfly_client_util::net::format_socket_addr;
@@ -333,8 +336,13 @@ impl Piece {
         Span::current().record("piece_id", piece_id);
         Span::current().record("piece_length", length);
 
+        // Record the start time.
+        let start_time = Instant::now();
+
         // Upload the piece content.
         let (_, reader) = self.storage.upload_piece(piece_id, task_id, range).await?;
+        collect_download_piece_duration_metrics(&TrafficType::LocalPeer, start_time.elapsed());
+
         Ok(reader)
     }
 
@@ -363,6 +371,25 @@ impl Piece {
         Span::current().record("piece_id", piece_id);
         Span::current().record("piece_length", length);
 
+        // Wait for the in-flight piece before acquiring the rate limiters.
+        if let Ok(piece) = self.storage.wait_for_piece_finished(piece_id).await {
+            debug!("finished piece {} from local", piece_id);
+            collect_download_piece_traffic_metrics(&TrafficType::LocalPeer, length);
+            return Ok(piece);
+        }
+
+        // Acquire the rate limiters before claiming the piece, so the claim is
+        // not held while waiting for tokens.
+        if is_prefetch {
+            self.prefetch_bandwidth_limiter
+                .acquire(length as usize)
+                .await;
+        }
+
+        self.download_bandwidth_limiter
+            .acquire(length as usize)
+            .await;
+
         // Record the start of downloading piece.
         let piece = self
             .storage
@@ -373,6 +400,7 @@ impl Piece {
         // return the piece directly.
         if piece.is_finished() {
             debug!("finished piece {} from local", piece_id);
+            collect_download_piece_traffic_metrics(&TrafficType::LocalPeer, length);
             return Ok(piece);
         }
 
@@ -382,18 +410,8 @@ impl Piece {
             };
         });
 
-        if is_prefetch {
-            // Acquire the prefetch rate limiter.
-            self.prefetch_bandwidth_limiter
-                .acquire(length as usize)
-                .await;
-        }
-
-        // Acquire the download rate limiter.
-        self.download_bandwidth_limiter
-            .acquire(length as usize)
-            .await;
-
+        // Record the start time.
+        let start_time = Instant::now();
         let (mut stream, offset, digest) = match (
             self.config.download.protocol.as_str(),
             parent.download_ip,
@@ -451,6 +469,7 @@ impl Piece {
                 length,
                 digest.as_str(),
                 parent.id.as_str(),
+                is_prefetch,
                 &mut stream,
                 self.config.storage.write_piece_timeout,
             )
@@ -458,6 +477,10 @@ impl Piece {
         {
             Ok(piece) => {
                 collect_download_piece_traffic_metrics(&TrafficType::RemotePeer, length);
+                collect_download_piece_duration_metrics(
+                    &TrafficType::RemotePeer,
+                    start_time.elapsed(),
+                );
 
                 scopeguard::ScopeGuard::into_inner(guard);
                 Ok(piece)
@@ -486,10 +509,34 @@ impl Piece {
         hdfs: Option<Hdfs>,
         hugging_face: Option<HuggingFace>,
         model_scope: Option<ModelScope>,
+        open_csg: Option<OpenCsg>,
     ) -> Result<metadata::Piece> {
         // Span record the piece_id.
         Span::current().record("piece_id", piece_id);
         Span::current().record("piece_length", length);
+
+        // Wait for the in-flight piece before acquiring the rate limiters.
+        if let Ok(piece) = self.storage.wait_for_piece_finished(piece_id).await {
+            debug!("finished piece {} from local", piece_id);
+            collect_download_piece_traffic_metrics(&TrafficType::LocalPeer, length);
+            return Ok(piece);
+        }
+
+        // Acquire the rate limiters before claiming the piece, so the claim is
+        // not held while waiting for tokens.
+        if is_prefetch {
+            self.prefetch_bandwidth_limiter
+                .acquire(length as usize)
+                .await;
+        }
+
+        self.back_to_source_bandwidth_limiter
+            .acquire(length as usize)
+            .await;
+
+        self.download_bandwidth_limiter
+            .acquire(length as usize)
+            .await;
 
         // Record the start of downloading piece.
         let piece = self
@@ -501,6 +548,7 @@ impl Piece {
         // return the piece directly.
         if piece.is_finished() {
             debug!("finished piece {} from local", piece_id);
+            collect_download_piece_traffic_metrics(&TrafficType::LocalPeer, length);
             return Ok(piece);
         }
 
@@ -509,23 +557,6 @@ impl Piece {
                 error!("set piece metadata failed: {}", err)
             };
         });
-
-        if is_prefetch {
-            // Acquire the prefetch rate limiter.
-            self.prefetch_bandwidth_limiter
-                .acquire(length as usize)
-                .await;
-        }
-
-        // Acquire the back to source rate limiter.
-        self.back_to_source_bandwidth_limiter
-            .acquire(length as usize)
-            .await;
-
-        // Acquire the download rate limiter.
-        self.download_bandwidth_limiter
-            .acquire(length as usize)
-            .await;
 
         // Download the piece from the source.
         let backend = self.backend_factory.build(url).inspect_err(|err| {
@@ -557,6 +588,7 @@ impl Piece {
                 hdfs,
                 hugging_face,
                 model_scope,
+                open_csg,
             })
             .await
             .inspect_err(|err| {
@@ -610,6 +642,7 @@ impl Piece {
                 task_id,
                 offset,
                 length,
+                is_prefetch,
                 &mut stream,
                 self.config.storage.write_piece_timeout,
             )
@@ -617,6 +650,10 @@ impl Piece {
         {
             Ok(piece) => {
                 collect_download_piece_traffic_metrics(&TrafficType::BackToSource, length);
+                collect_download_piece_duration_metrics(
+                    &TrafficType::BackToSource,
+                    start_time.elapsed(),
+                );
 
                 scopeguard::ScopeGuard::into_inner(guard);
                 Ok(piece)
@@ -682,11 +719,16 @@ impl Piece {
         Span::current().record("piece_id", piece_id);
         Span::current().record("piece_length", length);
 
+        // Record the start time.
+        let start_time = Instant::now();
+
         // Upload the piece content.
         let (_, reader) = self
             .storage
             .upload_persistent_piece(piece_id, task_id, range)
             .await?;
+        collect_download_piece_duration_metrics(&TrafficType::LocalPeer, start_time.elapsed());
+
         Ok(reader)
     }
 
@@ -729,6 +771,7 @@ impl Piece {
         // return the piece directly.
         if piece.is_finished() {
             debug!("finished persistent piece {} from local", piece_id);
+            collect_download_piece_traffic_metrics(&TrafficType::LocalPeer, length);
             return Ok(piece);
         }
 
@@ -742,6 +785,8 @@ impl Piece {
             };
         });
 
+        // Record the start time.
+        let start_time = Instant::now();
         let (mut stream, offset, digest) = match (
             self.config.download.protocol.as_str(),
             parent.download_ip,
@@ -805,6 +850,10 @@ impl Piece {
         {
             Ok(piece) => {
                 collect_download_piece_traffic_metrics(&TrafficType::RemotePeer, length);
+                collect_download_piece_duration_metrics(
+                    &TrafficType::RemotePeer,
+                    start_time.elapsed(),
+                );
 
                 scopeguard::ScopeGuard::into_inner(guard);
                 Ok(piece)
@@ -832,10 +881,32 @@ impl Piece {
         hdfs: Option<Hdfs>,
         hugging_face: Option<HuggingFace>,
         model_scope: Option<ModelScope>,
+        open_csg: Option<OpenCsg>,
     ) -> Result<metadata::Piece> {
         // Span record the piece_id.
         Span::current().record("piece_id", piece_id);
         Span::current().record("piece_length", length);
+
+        // Wait for the in-flight piece before acquiring the rate limiters.
+        if let Ok(piece) = self
+            .storage
+            .wait_for_persistent_piece_finished(piece_id)
+            .await
+        {
+            debug!("finished piece {} from local", piece_id);
+            collect_download_piece_traffic_metrics(&TrafficType::LocalPeer, length);
+            return Ok(piece);
+        }
+
+        // Acquire the rate limiters before claiming the piece, so the claim is
+        // not held while waiting for tokens.
+        self.back_to_source_bandwidth_limiter
+            .acquire(length as usize)
+            .await;
+
+        self.download_bandwidth_limiter
+            .acquire(length as usize)
+            .await;
 
         // Record the start of downloading piece.
         let piece = self
@@ -847,6 +918,7 @@ impl Piece {
         // return the piece directly.
         if piece.is_finished() {
             debug!("finished piece {} from local", piece_id);
+            collect_download_piece_traffic_metrics(&TrafficType::LocalPeer, length);
             return Ok(piece);
         }
 
@@ -859,16 +931,6 @@ impl Piece {
                 error!("set piece metadata failed: {}", err)
             };
         });
-
-        // Acquire the back to source rate limiter.
-        self.back_to_source_bandwidth_limiter
-            .acquire(length as usize)
-            .await;
-
-        // Acquire the download rate limiter.
-        self.download_bandwidth_limiter
-            .acquire(length as usize)
-            .await;
 
         // Download the piece from the source.
         let backend = self.backend_factory.build(url).inspect_err(|err| {
@@ -899,6 +961,7 @@ impl Piece {
                 hdfs,
                 hugging_face,
                 model_scope,
+                open_csg,
             })
             .await
             .inspect_err(|err| {
@@ -962,6 +1025,10 @@ impl Piece {
         {
             Ok(piece) => {
                 collect_download_piece_traffic_metrics(&TrafficType::BackToSource, length);
+                collect_download_piece_duration_metrics(
+                    &TrafficType::BackToSource,
+                    start_time.elapsed(),
+                );
 
                 scopeguard::ScopeGuard::into_inner(guard);
                 Ok(piece)
@@ -1027,11 +1094,16 @@ impl Piece {
         Span::current().record("piece_id", piece_id);
         Span::current().record("piece_length", length);
 
+        // Record the start time.
+        let start_time = Instant::now();
+
         // Upload the piece content.
         let (_, reader) = self
             .storage
             .upload_persistent_cache_piece(piece_id, task_id, range)
             .await?;
+        collect_download_piece_duration_metrics(&TrafficType::LocalPeer, start_time.elapsed());
+
         Ok(reader)
     }
 
@@ -1074,6 +1146,7 @@ impl Piece {
         // return the piece directly.
         if piece.is_finished() {
             debug!("finished persistent cache piece {} from local", piece_id);
+            collect_download_piece_traffic_metrics(&TrafficType::LocalPeer, length);
             return Ok(piece);
         }
 
@@ -1087,6 +1160,8 @@ impl Piece {
             };
         });
 
+        // Record the start time.
+        let start_time = Instant::now();
         let (mut stream, offset, digest) = match (
             self.config.download.protocol.as_str(),
             parent.download_ip,
@@ -1150,6 +1225,10 @@ impl Piece {
         {
             Ok(piece) => {
                 collect_download_piece_traffic_metrics(&TrafficType::RemotePeer, length);
+                collect_download_piece_duration_metrics(
+                    &TrafficType::RemotePeer,
+                    start_time.elapsed(),
+                );
 
                 scopeguard::ScopeGuard::into_inner(guard);
                 Ok(piece)
@@ -1165,53 +1244,109 @@ impl Piece {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use std::path::Path;
+    use std::time::Duration;
     use tempfile::tempdir;
 
+    async fn piece(dir: &Path) -> Piece {
+        let config = Arc::new(Config::default());
+        let storage = Arc::new(
+            Storage::new(config.clone(), dir, dir.to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let backend_factory = Arc::new(BackendFactory::new(config.clone(), None).unwrap());
+        Piece::new(
+            config,
+            storage,
+            backend_factory,
+            Arc::new(RateLimiter::builder().build()),
+            Arc::new(RateLimiter::builder().build()),
+            Arc::new(RateLimiter::builder().build()),
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
-    async fn test_calculate_interested() {
+    async fn download_from_source_waits_for_the_in_flight_piece_before_the_rate_limiters() {
+        let dir = tempdir().unwrap();
+        let piece = Arc::new(piece(dir.path()).await);
+        let task_id = "d3add1f66b0d0b8083f14479d6e181ec9e2b34cf07d4a1a2ee2fcf51d3a3f14a";
+        let piece_id = piece.id(task_id, 0);
+        let length = 64;
+
+        piece
+            .storage
+            .download_task_started(task_id, length, length, None)
+            .await
+            .unwrap();
+        piece
+            .storage
+            .download_piece_started(piece_id.as_str(), 0, 0, length)
+            .await
+            .unwrap();
+
+        let download = tokio::spawn({
+            let (piece, piece_id) = (piece.clone(), piece_id.clone());
+            async move {
+                piece
+                    .download_from_source(
+                        piece_id.as_str(),
+                        task_id,
+                        0,
+                        "http://example.com",
+                        0,
+                        length,
+                        HeaderMap::new(),
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+            }
+        });
+
+        piece
+            .storage
+            .download_piece_from_source_finished(
+                piece_id.as_str(),
+                task_id,
+                0,
+                length,
+                false,
+                &mut futures::stream::iter([Ok(Bytes::from(vec![0u8; length as usize]))]),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+
+        let finished = tokio::time::timeout(Duration::from_secs(1), download)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(finished.is_finished());
+    }
+
+    #[tokio::test]
+    async fn calculate_interested_splits_the_content_into_pieces() {
         let temp_dir = tempdir().unwrap();
-
-        let config = Config::default();
-        let config = Arc::new(config);
-
-        let storage = Storage::new(
-            config.clone(),
-            temp_dir.path(),
-            temp_dir.path().to_path_buf(),
-        )
-        .await
-        .unwrap();
-        let storage = Arc::new(storage);
-
-        let backend_factory = BackendFactory::new(config.clone(), None).unwrap();
-        let backend_factory = Arc::new(backend_factory);
-
-        let download_bandwidth_limiter = Arc::new(RateLimiter::builder().build());
-        let prefetch_bandwidth_limiter = Arc::new(RateLimiter::builder().build());
-        let back_to_source_bandwidth_limiter = Arc::new(RateLimiter::builder().build());
-
-        let piece = Piece::new(
-            config.clone(),
-            storage.clone(),
-            backend_factory.clone(),
-            download_bandwidth_limiter,
-            prefetch_bandwidth_limiter,
-            back_to_source_bandwidth_limiter,
-        )
-        .unwrap();
+        let piece = piece(temp_dir.path()).await;
 
         let test_cases = vec![
-            (1000, 1, None, 1, vec![0], 0, 1),
-            (1000, 5000, None, 5, vec![0, 1, 2, 3, 4], 4000, 1000),
-            (5000, 1000, None, 1, vec![0], 0, 1000),
+            (1000, 1, None, vec![0], Some((0, 1))),
+            (1000, 5000, None, vec![0, 1, 2, 3, 4], Some((4000, 1000))),
+            (5000, 1000, None, vec![0], Some((0, 1000))),
             (
                 10,
                 101,
                 None,
-                11,
                 vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-                100,
-                1,
+                Some((100, 1)),
             ),
             (
                 1000,
@@ -1220,10 +1355,8 @@ mod tests {
                     start: 1500,
                     length: 2000,
                 }),
-                3,
                 vec![1, 2, 3],
-                3000,
-                1000,
+                Some((3000, 1000)),
             ),
             (
                 1000,
@@ -1232,38 +1365,74 @@ mod tests {
                     start: 0,
                     length: 1,
                 }),
-                1,
                 vec![0],
-                0,
-                1000,
+                Some((0, 1000)),
             ),
+            (1000, 0, None, vec![], None),
         ];
 
-        for (
-            piece_length,
-            content_length,
-            range,
-            expected_len,
-            expected_numbers,
-            expected_last_piece_offset,
-            expected_last_piece_length,
-        ) in test_cases
+        for (piece_length, content_length, range, expected_numbers, expected_last_piece) in
+            test_cases
         {
             let pieces = piece
                 .calculate_interested(piece_length, content_length, range)
                 .unwrap();
-            assert_eq!(pieces.len(), expected_len);
-            assert_eq!(
-                pieces
-                    .iter()
-                    .map(|piece| piece.number)
-                    .collect::<Vec<u32>>(),
-                expected_numbers
-            );
+            let numbers: Vec<u32> = pieces.iter().map(|piece| piece.number).collect();
+            assert_eq!(numbers, expected_numbers);
 
-            let last_piece = pieces.last().unwrap();
-            assert_eq!(last_piece.offset, expected_last_piece_offset);
-            assert_eq!(last_piece.length, expected_last_piece_length);
+            let last_piece = pieces.last().map(|piece| (piece.offset, piece.length));
+            assert_eq!(last_piece, expected_last_piece);
+        }
+    }
+
+    #[tokio::test]
+    async fn calculate_interested_rejects_a_zero_length_range() {
+        let temp_dir = tempdir().unwrap();
+        let piece = piece(temp_dir.path()).await;
+
+        let result = piece.calculate_interested(
+            1000,
+            5000,
+            Some(Range {
+                start: 0,
+                length: 0,
+            }),
+        );
+        assert!(matches!(result, Err(Error::InvalidParameter)));
+    }
+
+    #[tokio::test]
+    async fn calculate_piece_length_clamps_the_optimized_length() {
+        let temp_dir = tempdir().unwrap();
+        let piece = piece(temp_dir.path()).await;
+
+        let test_cases = vec![
+            (0, MIN_PIECE_LENGTH),
+            (500 * MIN_PIECE_LENGTH, MIN_PIECE_LENGTH),
+            (500 * 5 * 1024 * 1024, 8 * 1024 * 1024),
+            (500 * MAX_PIECE_LENGTH, MAX_PIECE_LENGTH),
+            (1000 * MAX_PIECE_LENGTH, MAX_PIECE_LENGTH),
+        ];
+
+        for (content_length, expected) in test_cases {
+            let piece_length = piece
+                .calculate_piece_length(PieceLengthStrategy::OptimizeByFileLength(content_length));
+            assert_eq!(piece_length, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn calculate_piece_count_rounds_up_to_whole_pieces() {
+        let temp_dir = tempdir().unwrap();
+        let piece = piece(temp_dir.path()).await;
+
+        let test_cases = vec![(1000, 5000, 5), (1000, 5001, 6), (1000, 1, 1), (1000, 0, 0)];
+
+        for (piece_length, content_length, expected) in test_cases {
+            assert_eq!(
+                piece.calculate_piece_count(piece_length, content_length),
+                expected
+            );
         }
     }
 }

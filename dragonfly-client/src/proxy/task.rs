@@ -29,9 +29,9 @@ use dragonfly_client_metric::{
     collect_prefetch_task_failure_metrics, collect_prefetch_task_started_metrics,
 };
 use dragonfly_client_util::{
-    digest::is_blob_url,
+    digest::{is_blob_digest_url, is_manifest_digest_url},
     http::{headermap_to_hashmap, parse_range_header},
-    id_generator::TaskIDParameter,
+    id_generator::{repository_revision, TaskIDParameter},
     types::redacted::RedactedDownload,
 };
 use std::sync::Arc;
@@ -89,22 +89,21 @@ pub async fn download(
         .task_id(
             if let Some(content) = download.content_for_calculating_task_id.clone() {
                 TaskIDParameter::Content(content)
-            } else if download.enable_task_id_based_blob_digest && is_blob_url(&download.url) {
+            } else if download.enable_task_id_based_blob_digest && is_blob_digest_url(&download.url)
+            {
                 TaskIDParameter::BlobDigestBased(download.url.clone())
+            } else if download.enable_task_id_based_blob_digest
+                && is_manifest_digest_url(&download.url)
+            {
+                TaskIDParameter::ManifestDigestBased(download.url.clone())
             } else {
-                let revision = download
-                    .hugging_face
-                    .as_ref()
-                    .map(|hf| hf.revision.clone())
-                    .or_else(|| download.model_scope.as_ref().map(|ms| ms.revision.clone()));
-
                 TaskIDParameter::URLBased {
                     url: download.url.clone(),
                     piece_length: download.piece_length,
                     tag: download.tag.clone(),
                     application: download.application.clone(),
                     filtered_query_params: download.filtered_query_params.clone(),
-                    revision,
+                    revision: repository_revision(&download),
                 }
             },
         )

@@ -17,7 +17,7 @@
 use dragonfly_client_core::error::{ErrorType, OrErr};
 use dragonfly_client_core::{Error as ClientError, Result as ClientResult};
 use lru::LruCache;
-use rcgen::{Certificate, CertificateParams, KeyPair};
+use rcgen::{CertificateParams, Issuer, KeyPair};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -28,6 +28,9 @@ use tracing::instrument;
 
 /// The default capacity of the certificates cache.
 const DEFAULT_CERTS_CACHE_CAPACITY: usize = 1000;
+
+/// CaCert is a CA certificate together with its signing key, used to sign leaf certificates.
+pub type CaCert = Issuer<'static, KeyPair>;
 
 /// The type of the certificate and private key pair.
 type CertKeyPair = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
@@ -51,8 +54,24 @@ static SIMPLE_SELF_SIGNED_CERTS: LazyLock<Arc<Mutex<LruCache<String, CertKeyPair
     });
 
 /// Installs the aws-lc-rs crypto provider as the process-wide default for rustls.
-pub fn install_crypto_provider() {
+///
+/// With the `fips` feature, it is the FIPS provider, which only uses the FIPS module of AWS-LC.
+///
+/// # Errors
+///
+/// Returns an error if the `fips` feature is enabled and the process-wide default provider is
+/// not the FIPS provider.
+pub fn install_crypto_provider() -> ClientResult<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    #[cfg(feature = "fips")]
+    if !rustls::crypto::CryptoProvider::get_default().is_some_and(|provider| provider.fips()) {
+        return Err(ClientError::Unsupported(
+            "non-FIPS crypto provider in a FIPS build".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 /// A verifier that does not verify the server certificate.
@@ -127,7 +146,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 pub fn generate_ca_cert_from_pem(
     ca_cert_path: &PathBuf,
     ca_key_path: &PathBuf,
-) -> ClientResult<Certificate> {
+) -> ClientResult<CaCert> {
     // Load CA certificate and key with PEM format.
     let ca_cert_pem = fs::read(ca_cert_path)?;
     let ca_cert_pem = std::str::from_utf8(&ca_cert_pem)?;
@@ -136,9 +155,8 @@ pub fn generate_ca_cert_from_pem(
 
     // Parse CA certificate and key.
     let key_pair = KeyPair::from_pem(ca_key_pem).or_err(ErrorType::CertificateError)?;
-    let ca_params = CertificateParams::from_ca_cert_pem(ca_cert_pem, key_pair)
-        .or_err(ErrorType::CertificateError)?;
-    let ca_cert = Certificate::from_params(ca_params).or_err(ErrorType::CertificateError)?;
+    let ca_cert =
+        Issuer::from_ca_cert_pem(ca_cert_pem, key_pair).or_err(ErrorType::CertificateError)?;
 
     Ok(ca_cert)
 }
@@ -156,7 +174,7 @@ pub fn generate_cert_from_pem(cert_path: &PathBuf) -> ClientResult<Vec<Certifica
 /// by given subject alternative names with CA certificate.
 #[instrument(skip_all)]
 pub fn generate_self_signed_certs_by_ca_cert(
-    ca_cert: &Certificate,
+    ca_cert: &CaCert,
     host: &str,
     subject_alt_names: Vec<String>,
 ) -> ClientResult<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
@@ -167,12 +185,13 @@ pub fn generate_self_signed_certs_by_ca_cert(
     drop(cache);
 
     // Sign certificate with CA certificate by given subject alternative names.
-    let params = CertificateParams::new(subject_alt_names);
-    let cert = Certificate::from_params(params).or_err(ErrorType::CertificateError)?;
-    let cert_pem = cert
-        .serialize_pem_with_signer(ca_cert)
+    let params = CertificateParams::new(subject_alt_names).or_err(ErrorType::CertificateError)?;
+    let key_pair = KeyPair::generate().or_err(ErrorType::CertificateError)?;
+    let cert = params
+        .signed_by(&key_pair, ca_cert)
         .or_err(ErrorType::CertificateError)?;
-    let key_pem = cert.serialize_private_key_pem();
+    let cert_pem = cert.pem();
+    let key_pem = key_pair.serialize_pem();
 
     // Parse certificate.
     let mut cert_pem_reader = io::BufReader::new(cert_pem.as_bytes());
@@ -200,13 +219,11 @@ pub fn generate_simple_self_signed_certs(
     };
     drop(cache);
 
-    let cert = rcgen::generate_simple_self_signed(subject_alt_names)
-        .or_err(ErrorType::CertificateError)?;
-    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(cert.serialize_private_key_der().into());
-    let certs = vec![cert
-        .serialize_der()
-        .or_err(ErrorType::CertificateError)?
-        .into()];
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(subject_alt_names)
+            .or_err(ErrorType::CertificateError)?;
+    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
+    let certs = vec![cert.der().clone()];
 
     let mut cache = SIMPLE_SELF_SIGNED_CERTS.lock().unwrap();
     cache.push(host.to_string(), (certs.clone(), key.clone_key()));
@@ -247,13 +264,14 @@ pub fn load_key_from_pem(key_pem: &str) -> ClientResult<PrivateKeyDer<'static>> 
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::type_complexity)]
+
     use super::*;
     use rustls::client::danger::ServerCertVerifier;
     use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
     use std::io::Write;
     use tempfile::NamedTempFile;
 
-    // Generate the certificate and private key by script(`scripts/generate_certs.sh`).
     const SERVER_CERT: &str = r#"""
 -----BEGIN CERTIFICATE-----
 MIIDsDCCApigAwIBAgIUWuckNOpaPERz+QMACyqCqFJwYIYwDQYJKoZIhvcNAQEL
@@ -310,11 +328,16 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
 -----END PRIVATE KEY-----
 """#;
 
+    fn pem_file(pem: &str) -> NamedTempFile {
+        let file = NamedTempFile::new().unwrap();
+        file.as_file().write_all(pem.as_bytes()).unwrap();
+        file
+    }
+
     #[test]
-    fn test_no_verifier() {
+    fn no_verifier_accepts_any_server_cert() {
         let verifier = NoVerifier::new();
 
-        // Test verify_server_cert
         let result = verifier.verify_server_cert(
             &CertificateDer::from(vec![]),
             &[],
@@ -323,115 +346,163 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
             UnixTime::now(),
         );
         assert!(result.is_ok());
-
-        // Test supported_verify_schemes
-        let schemes = verifier.supported_verify_schemes();
-        assert!(!schemes.is_empty());
+        assert!(!verifier.supported_verify_schemes().is_empty());
     }
 
     #[test]
-    fn test_generate_ca_cert_from_pem() {
-        let ca_cert_file = NamedTempFile::new().unwrap();
-        let ca_key_file = NamedTempFile::new().unwrap();
+    fn generate_ca_cert_from_pem_requires_matching_pem_files() {
+        let test_cases: Vec<(&str, &str, fn(ClientResult<CaCert>))> = vec![
+            (SERVER_CERT, SERVER_KEY, |result| assert!(result.is_ok())),
+            (SERVER_CERT, "not a key", |result| {
+                assert!(matches!(result, Err(ClientError::ExternalError(_))));
+            }),
+            ("not a cert", SERVER_KEY, |result| {
+                assert!(matches!(result, Err(ClientError::ExternalError(_))));
+            }),
+        ];
 
-        ca_cert_file
-            .as_file()
-            .write_all(SERVER_CERT.as_bytes())
-            .unwrap();
-        ca_key_file
-            .as_file()
-            .write_all(SERVER_KEY.as_bytes())
-            .unwrap();
+        for (cert_pem, key_pem, expect) in test_cases {
+            let ca_cert_file = pem_file(cert_pem);
+            let ca_key_file = pem_file(key_pem);
+            expect(generate_ca_cert_from_pem(
+                &ca_cert_file.path().to_path_buf(),
+                &ca_key_file.path().to_path_buf(),
+            ));
+        }
+    }
+
+    #[test]
+    fn generate_ca_cert_from_pem_fails_on_a_missing_file() {
+        let ca_key_file = pem_file(SERVER_KEY);
 
         let result = generate_ca_cert_from_pem(
-            &ca_cert_file.path().to_path_buf(),
+            &PathBuf::from("/nonexistent/ca.crt"),
             &ca_key_file.path().to_path_buf(),
         );
-        assert!(result.is_ok());
+        assert!(matches!(result, Err(ClientError::IO(_))));
     }
 
     #[test]
-    fn test_generate_cert_from_pem() {
-        let cert_file = NamedTempFile::new().unwrap();
-        cert_file
-            .as_file()
-            .write_all(SERVER_CERT.as_bytes())
-            .unwrap();
+    fn generate_cert_from_pem_parses_the_certificates_in_the_file() {
+        let test_cases: Vec<(&str, fn(ClientResult<Vec<CertificateDer<'static>>>))> = vec![
+            (SERVER_CERT, |result| assert_eq!(result.unwrap().len(), 1)),
+            ("", |result| assert!(result.unwrap().is_empty())),
+            (
+                "-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n",
+                |result| assert!(matches!(result, Err(ClientError::IO(_)))),
+            ),
+        ];
 
-        let result = generate_cert_from_pem(&cert_file.path().to_path_buf());
-        assert!(result.is_ok());
-        assert!(!result.unwrap().is_empty());
+        for (pem, expect) in test_cases {
+            let cert_file = pem_file(pem);
+            expect(generate_cert_from_pem(&cert_file.path().to_path_buf()));
+        }
     }
 
     #[test]
-    fn test_generate_self_signed_certs_by_ca_cert() {
-        let ca_cert_file = NamedTempFile::new().unwrap();
-        let ca_key_file = NamedTempFile::new().unwrap();
-
-        ca_cert_file
-            .as_file()
-            .write_all(SERVER_CERT.as_bytes())
-            .unwrap();
-        ca_key_file
-            .as_file()
-            .write_all(SERVER_KEY.as_bytes())
-            .unwrap();
-
+    fn generate_self_signed_certs_by_ca_cert_caches_by_host() {
+        let ca_cert_file = pem_file(SERVER_CERT);
+        let ca_key_file = pem_file(SERVER_KEY);
         let ca_cert = generate_ca_cert_from_pem(
             &ca_cert_file.path().to_path_buf(),
             &ca_key_file.path().to_path_buf(),
         )
         .unwrap();
-        let host = "example.com";
-        let subject_alt_names = vec![host.to_string()];
 
-        let result = generate_self_signed_certs_by_ca_cert(&ca_cert, host, subject_alt_names);
-        assert!(result.is_ok());
-        let (certs, key) = result.unwrap();
-        assert!(!certs.is_empty());
+        let (certs, key) = generate_self_signed_certs_by_ca_cert(
+            &ca_cert,
+            "ca.example.com",
+            vec!["ca.example.com".to_string()],
+        )
+        .unwrap();
+        assert_eq!(certs.len(), 1);
         assert!(matches!(key, PrivateKeyDer::Pkcs8(_)));
+
+        let (cached_certs, cached_key) =
+            generate_self_signed_certs_by_ca_cert(&ca_cert, "ca.example.com", vec![]).unwrap();
+        assert_eq!(cached_certs, certs);
+        assert_eq!(cached_key.secret_der(), key.secret_der());
+
+        let (other_certs, _) = generate_self_signed_certs_by_ca_cert(
+            &ca_cert,
+            "other.example.com",
+            vec!["other.example.com".to_string()],
+        )
+        .unwrap();
+        assert_ne!(other_certs, certs);
     }
 
     #[test]
-    fn test_certs_to_raw_certs() {
-        let cert_file = NamedTempFile::new().unwrap();
-        cert_file
-            .as_file()
-            .write_all(SERVER_CERT.as_bytes())
-            .unwrap();
+    fn generate_simple_self_signed_certs_caches_by_host() {
+        let (certs, key) = generate_simple_self_signed_certs(
+            "simple.example.com",
+            vec!["simple.example.com".to_string()],
+        )
+        .unwrap();
+        assert_eq!(certs.len(), 1);
+        assert!(matches!(key, PrivateKeyDer::Pkcs8(_)));
 
-        let certs = generate_cert_from_pem(&cert_file.path().to_path_buf()).unwrap();
+        let (cached_certs, cached_key) =
+            generate_simple_self_signed_certs("simple.example.com", Vec::<String>::new()).unwrap();
+        assert_eq!(cached_certs, certs);
+        assert_eq!(cached_key.secret_der(), key.secret_der());
 
-        let raw_certs = certs_to_raw_certs(certs);
-        assert!(!raw_certs.is_empty());
+        let (other_certs, _) = generate_simple_self_signed_certs(
+            "other-simple.example.com",
+            vec!["other-simple.example.com".to_string()],
+        )
+        .unwrap();
+        assert_ne!(other_certs, certs);
     }
 
     #[test]
-    fn test_raw_certs_to_certs() {
-        let cert_file = NamedTempFile::new().unwrap();
-        cert_file
-            .as_file()
-            .write_all(SERVER_CERT.as_bytes())
-            .unwrap();
+    fn raw_certs_round_trip_through_der() {
+        let certs = load_certs_from_pem(SERVER_CERT).unwrap();
 
-        let certs = generate_cert_from_pem(&cert_file.path().to_path_buf()).unwrap();
-        let raw_certs = certs_to_raw_certs(certs);
-
-        let certs = raw_certs_to_certs(raw_certs);
-        assert!(!certs.is_empty());
+        let raw_certs = certs_to_raw_certs(certs.clone());
+        assert_eq!(raw_certs.len(), 1);
+        assert_eq!(raw_certs[0], certs[0].as_ref());
+        assert_eq!(raw_certs_to_certs(raw_certs), certs);
+        assert!(raw_certs_to_certs(vec![]).is_empty());
     }
 
     #[test]
-    fn test_load_certs_from_pem() {
-        let result = load_certs_from_pem(SERVER_CERT);
-        assert!(result.is_ok());
-        assert!(!result.unwrap().is_empty());
+    fn load_certs_from_pem_parses_the_certificates() {
+        let test_cases: Vec<(&str, fn(ClientResult<Vec<CertificateDer<'static>>>))> = vec![
+            (SERVER_CERT, |result| assert_eq!(result.unwrap().len(), 1)),
+            ("", |result| assert!(result.unwrap().is_empty())),
+            (SERVER_KEY, |result| assert!(result.unwrap().is_empty())),
+            (
+                "-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n",
+                |result| assert!(matches!(result, Err(ClientError::IO(_)))),
+            ),
+        ];
+
+        for (pem, expect) in test_cases {
+            expect(load_certs_from_pem(pem));
+        }
     }
 
     #[test]
-    fn test_load_key_from_pem() {
-        let result = load_key_from_pem(SERVER_KEY);
-        assert!(result.is_ok());
-        assert!(matches!(result.unwrap(), PrivateKeyDer::Pkcs8(_)));
+    fn load_key_from_pem_requires_a_private_key() {
+        let test_cases: Vec<(&str, fn(ClientResult<PrivateKeyDer<'static>>))> = vec![
+            (SERVER_KEY, |result| {
+                assert!(matches!(result.unwrap(), PrivateKeyDer::Pkcs8(_)));
+            }),
+            ("", |result| {
+                assert!(matches!(result, Err(ClientError::Unknown(_))));
+            }),
+            (SERVER_CERT, |result| {
+                assert!(matches!(result, Err(ClientError::Unknown(_))));
+            }),
+            (
+                "-----BEGIN PRIVATE KEY-----\nnot base64\n-----END PRIVATE KEY-----\n",
+                |result| assert!(matches!(result, Err(ClientError::IO(_)))),
+            ),
+        ];
+
+        for (pem, expect) in test_cases {
+            expect(load_key_from_pem(pem));
+        }
     }
 }

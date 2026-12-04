@@ -162,6 +162,20 @@ impl GC {
 
             // If the task is expired and not uploading, evict the task.
             if task.is_expired(self.config.gc.policy.task_ttl) {
+                // A destination the download was hard linked to is still in place: the content
+                // is in use outside the storage. Evicting the task would free nothing, since the
+                // destination keeps the bytes, and it would take this peer away from the
+                // scheduler for content the host still has. The task lives as long as the
+                // destination does; whoever removes the destination deletes the task, and a
+                // task nothing links to any more is evicted here, by its ttl.
+                if self.storage.is_task_linked(&task.id).await {
+                    info!(
+                        "task {} is expired but its content is still hard linked, skip it",
+                        task.id
+                    );
+                    continue;
+                }
+
                 self.storage.delete_task(&task.id).await;
                 info!("evict task {}", task.id);
 
@@ -235,6 +249,8 @@ impl GC {
         let mut evicted_space = 0;
         let mut exempt_count: u64 = 0;
         let mut exempt_space: u64 = 0;
+        let mut linked_count: u64 = 0;
+        let mut linked_space: u64 = 0;
         for task in tasks {
             // Evict enough space.
             if evicted_space >= need_evict_space {
@@ -246,6 +262,19 @@ impl GC {
                 exempt_count += 1;
                 exempt_space += task.content_length().unwrap_or(0);
                 info!("task {} is exempt from gc, skip it", task.id);
+                continue;
+            }
+
+            // A task whose content is still hard linked outside the storage frees nothing when
+            // evicted, and counting its length would end the loop before it reaches a task that
+            // does hold disk. The ttl no longer evicts linked tasks, so they sort first.
+            if self.storage.is_task_linked(&task.id).await {
+                linked_count += 1;
+                linked_space += task.content_length().unwrap_or(0);
+                info!(
+                    "task {} is still hard linked, evicting it frees nothing, skip it",
+                    task.id
+                );
                 continue;
             }
 
@@ -288,9 +317,15 @@ impl GC {
             error!(
                 "CRITICAL: disk pressure eviction could not free enough space: \
                  needed {} bytes but only freed {} bytes. \
-                 {} gc-exempt tasks are holding {} bytes. \
-                 Consider removing gc exemptions or adding disk capacity.",
-                need_evict_space, evicted_space, exempt_count, exempt_space
+                 {} gc-exempt tasks are holding {} bytes, \
+                 {} tasks hard linked outside the storage share {} bytes with their destinations. \
+                 Consider removing gc exemptions, removing unused images or adding disk capacity.",
+                need_evict_space,
+                evicted_space,
+                exempt_count,
+                exempt_space,
+                linked_count,
+                linked_space
             );
         }
 

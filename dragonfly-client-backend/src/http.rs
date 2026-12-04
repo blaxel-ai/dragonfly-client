@@ -56,7 +56,7 @@ use dragonfly_client_core::{
     error::{ErrorType, OrErr},
     Error, Result,
 };
-use dragonfly_client_util::{http::validate_ranged_response, tls::NoVerifier};
+use dragonfly_client_util::http::validate_ranged_response;
 use futures::{StreamExt, TryStreamExt};
 use http::header::{
     HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, LOCATION, RANGE, TRANSFER_ENCODING,
@@ -75,7 +75,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_util::io::StreamReader;
-use tracing::{debug, error, instrument};
+use tracing::{debug, error, instrument, warn};
 use url::Url;
 
 /// The HTTP scheme.
@@ -156,11 +156,16 @@ impl HTTP {
         //
         // Solution: Disable all compression formats (gzip, brotli, zstd, deflate) to ensure
         // we receive and store uncompressed content, eliminating the double-decompression issue.
-        // Default TLS client config with no validation.
-        let client_config_builder = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(NoVerifier::new())
-            .with_no_client_auth();
+
+        // Default TLS client config: server certificates are verified
+        // against the platform's root store. A download URL can be the
+        // credential itself (a presigned S3 GET), and whoever answers for
+        // the endpoint with any certificate would read it and choose the
+        // bytes every peer then shares as that task; the task id does not
+        // depend on the bytes. A server with its own CA passes its chain in
+        // the request's certificate_chain (client() below) instead of
+        // turning verification off.
+        let client_config_builder = platform_roots_tls_config()?;
 
         let client = reqwest::Client::builder()
             // Disable automatic compression to prevent double-decompression issues.
@@ -962,6 +967,28 @@ fn remove_sensitive_headers(headers: &mut HeaderMap, next: &Url, previous: &Url)
     }
 }
 
+/// Builds a rustls client config that verifies server certificates against the
+/// platform's root store. Every backend that sends a credential or caches what
+/// the server returns uses it, so a server answering with any certificate can
+/// neither read the credential nor choose the bytes peers share for the task.
+pub(crate) fn platform_roots_tls_config() -> Result<rustls::ClientConfig> {
+    let mut root_cert_store = rustls::RootCertStore::empty();
+    let native_certs = rustls_native_certs::load_native_certs();
+    for err in &native_certs.errors {
+        warn!("load a platform root certificate: {}", err);
+    }
+    root_cert_store.add_parsable_certificates(native_certs.certs);
+    if root_cert_store.is_empty() {
+        return Err(Error::Unknown(
+            "no platform root certificate to verify https servers with".to_string(),
+        ));
+    }
+
+    Ok(rustls::ClientConfig::builder()
+        .with_root_certificates(root_cert_store)
+        .with_no_client_auth())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::type_complexity)]
@@ -1732,7 +1759,7 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
     }
 
     #[tokio::test]
-    async fn https_requests_trust_the_given_ca_or_skip_verification() {
+    async fn https_requests_trust_the_given_ca_or_the_platform_roots() {
         install_crypto_provider().unwrap();
 
         let test_cases: Vec<(Option<&str>, fn(StatResponse), fn(GetResponse<Body>, &str))> = vec![
@@ -1749,13 +1776,12 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
                 |response| assert!(!response.success),
                 |response, _| assert!(!response.success),
             ),
+            // No certificate_chain in the request: the server's self-signed
+            // certificate is checked against the platform roots and refused.
             (
                 None,
-                |response| assert_eq!(response.http_status_code, Some(StatusCode::OK)),
-                |response, body| {
-                    assert_eq!(response.http_status_code, Some(StatusCode::OK));
-                    assert_eq!(body, "OK");
-                },
+                |response| assert!(!response.success),
+                |response, _| assert!(!response.success),
             ),
         ];
 

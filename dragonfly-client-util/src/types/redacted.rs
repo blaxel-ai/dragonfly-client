@@ -23,6 +23,23 @@ use std::fmt;
 /// Placeholder inserted in place of redacted secret material.
 const REDACTED: &str = "[REDACTED]";
 
+/// Returns the URL without its query string and fragment, for logs.
+///
+/// A download URL may carry its credential in the query: a presigned S3 GET
+/// holds `X-Amz-Credential`, `X-Amz-Security-Token` and `X-Amz-Signature`,
+/// which together grant the object for the URL's lifetime. Span fields and
+/// log lines that name the URL go through this, so they keep what identifies
+/// the object (scheme, host, path) and drop what authenticates the request.
+///
+/// ```ignore
+/// use crate::types::redacted::redacted_url;
+/// Span::current().record("url", redacted_url(&download.url));
+/// ```
+pub fn redacted_url(url: &str) -> String {
+    let end = url.find(['?', '#']).unwrap_or(url.len());
+    url[..end].to_string()
+}
+
 /// Debug-safe wrapper around [`Download`].
 ///
 /// Use at log sites that would otherwise Debug-print the full `Download`
@@ -46,6 +63,9 @@ const REDACTED: &str = "[REDACTED]";
 /// - `hdfs.delegation_token`
 /// - `hugging_face.token`
 /// - `model_scope.token`
+/// - sensitive request headers such as `authorization`, `cookie`, and
+///   object-storage session-token headers
+/// - the query string and fragment of `url` (see [`redacted_url`])
 /// - `open_csg.token`
 ///
 /// Non-secret identifiers such as `object_storage.access_key_id` are left
@@ -99,7 +119,7 @@ impl fmt::Debug for RedactedDownload<'_> {
         } = self.0;
 
         f.debug_struct("Download")
-            .field("url", url)
+            .field("url", &redacted_url(url))
             .field("range", range)
             .field("tag", tag)
             .field("application", application)
@@ -172,7 +192,7 @@ impl fmt::Debug for RedactedDownloadPersistentTaskRequest<'_> {
         } = self.0;
 
         f.debug_struct("DownloadPersistentTaskRequest")
-            .field("url", url)
+            .field("url", &redacted_url(url))
             .field("persistent", persistent)
             .field("output_path", output_path)
             .field("remote_ip", remote_ip)
@@ -204,7 +224,7 @@ impl<B> fmt::Debug for RedactedHTTPProxyRequest<'_, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Request")
             .field("method", self.0.method())
-            .field("uri", self.0.uri())
+            .field("uri", &redacted_url(&self.0.uri().to_string()))
             .field("version", &self.0.version())
             .field("headers", &KeyRequestHeader(self.0.headers()))
             .finish_non_exhaustive()
@@ -318,6 +338,43 @@ mod tests {
 
     use super::*;
     use std::collections::HashMap;
+
+    const PRESIGNED_URL: &str = "https://bucket.s3.us-east-1.amazonaws.com/main/sandbox/image/initrd?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAEXAMPLE%2F20261110%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Security-Token=SESSION_TOKEN_SECRET&X-Amz-Signature=SIGNATURE_SECRET";
+
+    #[test]
+    fn redacted_url_drops_the_query_string() {
+        assert_eq!(
+            redacted_url(PRESIGNED_URL),
+            "https://bucket.s3.us-east-1.amazonaws.com/main/sandbox/image/initrd"
+        );
+    }
+
+    #[test]
+    fn redacted_url_drops_a_fragment_and_keeps_a_bare_url() {
+        assert_eq!(
+            redacted_url("https://example.com/a/b#frag"),
+            "https://example.com/a/b"
+        );
+        assert_eq!(
+            redacted_url("https://example.com/a/b"),
+            "https://example.com/a/b"
+        );
+        assert_eq!(redacted_url(""), "");
+    }
+
+    #[test]
+    fn redacted_download_debug_drops_the_url_query() {
+        let download = Download {
+            url: PRESIGNED_URL.to_string(),
+            ..Default::default()
+        };
+        let debug = format!("{:?}", RedactedDownload(&download));
+        assert!(debug.contains("/main/sandbox/image/initrd"));
+        assert!(!debug.contains("SESSION_TOKEN_SECRET"));
+        assert!(!debug.contains("SIGNATURE_SECRET"));
+        assert!(!debug.contains("X-Amz-"));
+        assert_eq!(download.url, PRESIGNED_URL);
+    }
 
     const ACCESS_KEY_SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 

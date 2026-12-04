@@ -136,6 +136,14 @@ impl Storage {
         self.content.hard_link_task(task_id, to).await
     }
 
+    /// is_task_linked reports whether a file outside the storage still hard links to the task
+    /// content, i.e. a destination `hard_link_task` wrote is still in place. A task without
+    /// content, or whose content cannot be read, is not linked.
+    #[instrument(skip_all)]
+    pub async fn is_task_linked(&self, id: &str) -> bool {
+        matches!(self.content.task_link_count(id).await, Ok(count) if count > 1)
+    }
+
     /// Copies the task content to the destination.
     #[instrument(skip_all)]
     pub async fn copy_task(&self, id: &str, to: &Path) -> Result<()> {
@@ -2774,5 +2782,34 @@ mod tests {
             storage.metadata.get_images_by_task(TASK_ID).unwrap().len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn test_is_task_linked() {
+        let temp_dir = tempdir().unwrap();
+        let storage = Storage::new(
+            Arc::new(Config::default()),
+            temp_dir.path(),
+            temp_dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+
+        // No content: not linked.
+        let task_id = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4";
+        assert!(!storage.is_task_linked(task_id).await);
+
+        // Content only the storage holds: not linked.
+        storage.content.create_task(task_id, 0).await.unwrap();
+        assert!(!storage.is_task_linked(task_id).await);
+
+        // A destination hard linked to the content: linked.
+        let output = temp_dir.path().join("output");
+        storage.hard_link_task(task_id, &output).await.unwrap();
+        assert!(storage.is_task_linked(task_id).await);
+
+        // The destination removed: not linked any more.
+        fs::remove_file(&output).await.unwrap();
+        assert!(!storage.is_task_linked(task_id).await);
     }
 }

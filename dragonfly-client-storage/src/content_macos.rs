@@ -250,6 +250,16 @@ impl Content {
         Ok(())
     }
 
+    /// task_link_count returns the number of hard links to the task content: 1 while only
+    /// this storage holds it, more while a destination that `hard_link_task` linked to it
+    /// still exists. A destination the content was copied to (the hard link failed) is not
+    /// counted, and a destination that was moved still is: a rename keeps the link.
+    pub async fn task_link_count(&self, task_id: &str) -> Result<u64> {
+        let task_path = self.get_task_path(task_id);
+        let metadata = fs::metadata(task_path.as_path()).await?;
+        Ok(metadata.nlink())
+    }
+
     /// Copies the task content to the destination.
     #[instrument(skip_all)]
     pub async fn copy_task(&self, task_id: &str, to: &Path) -> Result<()> {
@@ -1047,6 +1057,34 @@ mod tests {
             .unwrap());
 
         content.hard_link_task(task_id, &to).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_task_link_count() {
+        let temp_dir = tempdir().unwrap();
+        let config = Arc::new(Config::default());
+        let content = Content::new(config, temp_dir.path()).await.unwrap();
+
+        let task_id = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4";
+        content.create_task(task_id, 0).await.unwrap();
+        assert_eq!(content.task_link_count(task_id).await.unwrap(), 1);
+
+        // A destination linked to the content counts, wherever it is moved to.
+        let to = temp_dir.path().join("output");
+        content.hard_link_task(task_id, &to).await.unwrap();
+        assert_eq!(content.task_link_count(task_id).await.unwrap(), 2);
+
+        let moved = temp_dir.path().join("moved");
+        fs::rename(&to, &moved).await.unwrap();
+        assert_eq!(content.task_link_count(task_id).await.unwrap(), 2);
+
+        // Once the destination is removed, only the storage holds the content.
+        fs::remove_file(&moved).await.unwrap();
+        assert_eq!(content.task_link_count(task_id).await.unwrap(), 1);
+
+        // No content, no count.
+        content.delete_task(task_id).await.unwrap();
+        assert!(content.task_link_count(task_id).await.is_err());
     }
 
     #[tokio::test]

@@ -23,10 +23,9 @@ use dragonfly_client_util::{
     http::basic_auth,
     http::query_params::default_proxy_rule_filtered_query_params,
     ratelimiter::bbr::BBRConfig,
-    tls::{generate_ca_cert_from_pem, generate_cert_from_pem},
+    tls::{generate_ca_cert_from_pem, generate_cert_from_pem, CaCert},
 };
 use local_ip_address::{local_ip, local_ipv6};
-use rcgen::Certificate;
 use regex::Regex;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
@@ -1408,7 +1407,7 @@ impl Default for ProxyServer {
 /// Implement ProxyServer.
 impl ProxyServer {
     /// Load the cert.
-    pub fn load_cert(&self) -> Result<Option<Certificate>> {
+    pub fn load_cert(&self) -> Result<Option<CaCert>> {
         if let (Some(server_ca_cert_path), Some(server_ca_key_path)) =
             (self.ca_cert.clone(), self.ca_key.clone())
         {
@@ -1845,75 +1844,75 @@ impl Default for Backend {
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
     /// The host configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub host: Host,
 
     /// The server configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub server: Server,
 
     /// The download configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub download: Download,
 
     /// The upload configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub upload: Upload,
 
     /// The manager configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub manager: Manager,
 
     /// The scheduler configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub scheduler: Scheduler,
 
     /// The seed peer configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub seed_peer: SeedPeer,
 
     /// The dynconfig configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub dynconfig: Dynconfig,
 
     /// The storage configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub storage: Storage,
 
     /// The backend configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub backend: Backend,
 
     /// The gc configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub gc: GC,
 
     /// The proxy configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub proxy: Proxy,
 
     /// The security configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub security: Security,
 
     /// The health configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub health: Health,
 
     /// The metrics configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub metrics: Metrics,
 
     /// The stats configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub stats: Stats,
 
     /// The tracing configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub tracing: Tracing,
 
     /// The network configuration for dfdaemon.
-    #[validate]
+    #[validate(nested)]
     pub network: Network,
 }
 

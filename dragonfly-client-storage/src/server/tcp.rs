@@ -100,36 +100,7 @@ impl TCPServer {
 
     /// Starts the storage tcp server.
     pub async fn run(&mut self) -> ClientResult<()> {
-        let socket = Socket::new(
-            Domain::for_address(self.addr),
-            Type::STREAM,
-            Some(Protocol::TCP),
-        )?;
-        socket.set_tcp_nodelay(true)?;
-        socket.set_nonblocking(true)?;
-        socket.set_tcp_keepalive(
-            &TcpKeepalive::new()
-                .with_interval(super::DEFAULT_KEEPALIVE_INTERVAL)
-                .with_time(super::DEFAULT_KEEPALIVE_TIME)
-                .with_retries(super::DEFAULT_KEEPALIVE_RETRIES),
-        )?;
-        #[cfg(target_os = "linux")]
-        {
-            use dragonfly_client_util::net::set_tcp_fastopen;
-            use std::os::unix::io::AsRawFd;
-            use tracing::{info, warn};
-
-            if self.config.storage.server.tcp_fastopen {
-                if let Err(err) = set_tcp_fastopen(socket.as_raw_fd()) {
-                    warn!("failed to enable tcp fastopen: {}", err);
-                } else {
-                    info!("enabled tcp fastopen");
-                }
-            }
-        }
-
-        socket.bind(&self.addr.into())?;
-        socket.listen(1024)?;
+        let socket = listener_socket(self.addr, self.config.storage.server.tcp_fastopen)?;
         let std_listener: std::net::TcpListener = socket.into();
         let listener = TcpListener::from_std(std_listener).inspect_err(|err| {
             error!("failed to bind tcp server: {}", err);
@@ -139,12 +110,17 @@ impl TCPServer {
         loop {
             tokio::select! {
                 tcp_accepted = listener.accept() => {
+                    // An accept error (a connection reset before it was
+                    // accepted, file descriptors exhausted) is not the
+                    // server's: log it and keep listening, rather than
+                    // return it and end dfdaemon (a server that returns an
+                    // error makes dfdaemon exit). The pause keeps an error
+                    // that repeats, such as EMFILE, from spinning the loop.
                     let (tcp, remote_address) = match tcp_accepted {
                         Ok(accepted) => accepted,
-                        // Accept errors are transient (e.g. ECONNABORTED,
-                        // EMFILE), so keep serving.
                         Err(err) => {
-                            error!("failed to accept connection: {}", err);
+                            error!("failed to accept tcp connection: {}", err);
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                             continue;
                         }
                     };
@@ -166,6 +142,47 @@ impl TCPServer {
 
         Ok(())
     }
+}
+
+/// Creates the storage server's listening socket on addr: bound, listening
+/// and non-blocking.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn listener_socket(addr: SocketAddr, tcp_fastopen: bool) -> ClientResult<Socket> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    // SO_REUSEADDR, which std and tokio listeners set and a raw socket2
+    // socket does not. Without it a restarted dfdaemon cannot bind while
+    // the previous process's peer connections on this port sit in
+    // TIME_WAIT (60 s on Linux): bind fails with EADDRINUSE, and on
+    // 2026-11-14 and 2026-11-15 that left busy hosts' daemons half shut
+    // down and off the scheduler for a day and more. On Linux it does not
+    // let a second live listener take the port (that is SO_REUSEPORT).
+    socket.set_reuse_address(true)?;
+    socket.set_tcp_nodelay(true)?;
+    socket.set_nonblocking(true)?;
+    socket.set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_interval(super::DEFAULT_KEEPALIVE_INTERVAL)
+            .with_time(super::DEFAULT_KEEPALIVE_TIME)
+            .with_retries(super::DEFAULT_KEEPALIVE_RETRIES),
+    )?;
+    #[cfg(target_os = "linux")]
+    {
+        use dragonfly_client_util::net::set_tcp_fastopen;
+        use std::os::unix::io::AsRawFd;
+        use tracing::{info, warn};
+
+        if tcp_fastopen {
+            if let Err(err) = set_tcp_fastopen(socket.as_raw_fd()) {
+                warn!("failed to enable tcp fastopen: {}", err);
+            } else {
+                info!("enabled tcp fastopen");
+            }
+        }
+    }
+
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    Ok(socket)
 }
 
 /// Handles TCP connections and requests.
@@ -990,5 +1007,36 @@ mod tests {
                 expected_ok
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    /// A restarted daemon binds its port while the previous process's
+    /// connections on it are in TIME_WAIT (2026-11-15: EADDRINUSE without
+    /// SO_REUSEADDR).
+    #[test]
+    fn listener_socket_rebinds_over_time_wait() {
+        let socket = listener_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let listener: TcpListener = socket.into();
+        listener.set_nonblocking(false).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // The server closes first, as a stopping daemon does, so the
+        // TIME_WAIT is on the server's side of the connection: its port.
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (served, _) = listener.accept().unwrap();
+        served.shutdown(Shutdown::Both).unwrap();
+        drop(served);
+        let mut buf = [0u8; 1];
+        assert_eq!(client.read(&mut buf).unwrap(), 0);
+        drop(client);
+        drop(listener);
+
+        listener_socket(addr, false).expect("rebind over TIME_WAIT");
     }
 }

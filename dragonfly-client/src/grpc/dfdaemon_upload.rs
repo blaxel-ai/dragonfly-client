@@ -61,7 +61,7 @@ use dragonfly_client_util::{
     ratelimiter::bbr::BBR,
     shutdown,
     sysinfo::SystemMonitor,
-    types::redacted::{RedactedDownload, RedactedDownloadPersistentTaskRequest},
+    types::redacted::{redacted_url, RedactedDownload, RedactedDownloadPersistentTaskRequest},
 };
 use futures::future::select_all;
 use opentelemetry::Context;
@@ -325,7 +325,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         Span::current().record("host_id", host_id.as_str());
         Span::current().record("task_id", task_id.as_str());
         Span::current().record("peer_id", peer_id.as_str());
-        Span::current().record("url", download.url.clone());
+        Span::current().record("url", redacted_url(&download.url));
         Span::current().record(
             "remote_ip",
             download.remote_ip.clone().unwrap_or_default().as_str(),
@@ -792,7 +792,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
 
         // Span record the task id and url.
         Span::current().record("task_id", request.task_id.as_str());
-        Span::current().record("url", request.url.as_str());
+        Span::current().record("url", redacted_url(&request.url));
         Span::current().record(
             "remote_ip",
             request.remote_ip.clone().unwrap_or_default().as_str(),

@@ -44,7 +44,7 @@ use dragonfly_client_core::{
     error::{BackendError, ErrorType, OrErr},
     Error, Result,
 };
-use dragonfly_client_util::{http::validate_ranged_response, tls::NoVerifier};
+use dragonfly_client_util::http::validate_ranged_response;
 use futures::{StreamExt, TryStreamExt};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, RANGE, USER_AGENT};
 use reqwest::Client;
@@ -212,11 +212,9 @@ pub struct ModelScope {
 impl ModelScope {
     /// Create a new ModelScope backend.
     pub fn new(config: Arc<Config>) -> Result<Self> {
-        // Default TLS client config with no validation.
-        let client_config_builder = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(NoVerifier::new())
-            .with_no_client_auth();
+        // Verify the hub against the platform roots: every request carries the
+        // hub token, and the response becomes the task peers share.
+        let client_config_builder = crate::http::platform_roots_tls_config()?;
 
         let client = reqwest::Client::builder()
             .no_gzip()

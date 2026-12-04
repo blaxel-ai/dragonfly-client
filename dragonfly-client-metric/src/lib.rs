@@ -948,10 +948,12 @@ impl TaskSize {
 pub fn collect_upload_task_started_metrics(typ: i32, tag: &str, app: &str) {
     let typ = typ.to_string();
 
-    UPLOAD_TASK_COUNT.with_label_values(&[&typ, tag, app]).inc();
+    UPLOAD_TASK_COUNT
+        .with_label_values(&[typ.as_str(), tag, app])
+        .inc();
 
     CONCURRENT_UPLOAD_TASK_GAUGE
-        .with_label_values(&[&typ, tag, app])
+        .with_label_values(&[typ.as_str(), tag, app])
         .inc();
 }
 
@@ -982,11 +984,11 @@ pub fn collect_upload_task_finished_metrics(
     let task_size = task_size.to_string();
 
     UPLOAD_TASK_DURATION
-        .with_label_values(&[&typ, &task_size])
+        .with_label_values(&[typ.as_str(), &task_size])
         .observe(cost.as_millis() as f64);
 
     CONCURRENT_UPLOAD_TASK_GAUGE
-        .with_label_values(&[&typ, tag, app])
+        .with_label_values(&[typ.as_str(), tag, app])
         .dec();
 }
 
@@ -995,11 +997,11 @@ pub fn collect_upload_task_failure_metrics(typ: i32, tag: &str, app: &str) {
     let typ = typ.to_string();
 
     UPLOAD_TASK_FAILURE_COUNT
-        .with_label_values(&[&typ, tag, app])
+        .with_label_values(&[typ.as_str(), tag, app])
         .inc();
 
     CONCURRENT_UPLOAD_TASK_GAUGE
-        .with_label_values(&[&typ, tag, app])
+        .with_label_values(&[typ.as_str(), tag, app])
         .dec();
 }
 
@@ -1008,11 +1010,11 @@ pub fn collect_download_task_started_metrics(typ: i32, tag: &str, app: &str, pri
     let typ = typ.to_string();
 
     DOWNLOAD_TASK_COUNT
-        .with_label_values(&[&typ, tag, app, priority])
+        .with_label_values(&[typ.as_str(), tag, app, priority])
         .inc();
 
     CONCURRENT_DOWNLOAD_TASK_GAUGE
-        .with_label_values(&[&typ, tag, app, priority])
+        .with_label_values(&[typ.as_str(), tag, app, priority])
         .inc();
 }
 
@@ -1048,11 +1050,11 @@ pub fn collect_download_task_finished_metrics(
     let task_size = task_size.to_string();
 
     DOWNLOAD_TASK_DURATION
-        .with_label_values(&[&typ, &task_size])
+        .with_label_values(&[typ.as_str(), &task_size])
         .observe(cost.as_millis() as f64);
 
     CONCURRENT_DOWNLOAD_TASK_GAUGE
-        .with_label_values(&[&typ, tag, app, priority])
+        .with_label_values(&[typ.as_str(), tag, app, priority])
         .dec();
 }
 
@@ -1061,11 +1063,11 @@ pub fn collect_download_task_failure_metrics(typ: i32, tag: &str, app: &str, pri
     let typ = typ.to_string();
 
     DOWNLOAD_TASK_FAILURE_COUNT
-        .with_label_values(&[&typ, tag, app, priority])
+        .with_label_values(&[typ.as_str(), tag, app, priority])
         .inc();
 
     CONCURRENT_DOWNLOAD_TASK_GAUGE
-        .with_label_values(&[&typ, tag, app, priority])
+        .with_label_values(&[typ.as_str(), tag, app, priority])
         .dec();
 }
 
@@ -1099,22 +1101,30 @@ pub fn collect_download_piece_duration_metrics(typ: &TrafficType, cost: Duration
 
 /// Collects the upload piece started metrics.
 pub fn collect_upload_piece_started_metrics() {
-    CONCURRENT_UPLOAD_PIECE_GAUGE.with_label_values(&[]).inc();
+    CONCURRENT_UPLOAD_PIECE_GAUGE
+        .with_label_values(&[] as &[&str])
+        .inc();
 }
 
 /// Collects the upload piece finished metrics.
 pub fn collect_upload_piece_finished_metrics() {
-    CONCURRENT_UPLOAD_PIECE_GAUGE.with_label_values(&[]).dec();
+    CONCURRENT_UPLOAD_PIECE_GAUGE
+        .with_label_values(&[] as &[&str])
+        .dec();
 }
 
 /// Collects the upload piece traffic metrics.
 pub fn collect_upload_piece_traffic_metrics(length: u64) {
-    UPLOAD_TRAFFIC.with_label_values(&[]).inc_by(length);
+    UPLOAD_TRAFFIC
+        .with_label_values(&[] as &[&str])
+        .inc_by(length);
 }
 
 /// Collects the upload piece failure metrics.
 pub fn collect_upload_piece_failure_metrics() {
-    CONCURRENT_UPLOAD_PIECE_GAUGE.with_label_values(&[]).dec();
+    CONCURRENT_UPLOAD_PIECE_GAUGE
+        .with_label_values(&[] as &[&str])
+        .dec();
 }
 
 /// Collects the backend request started metrics.
@@ -1147,20 +1157,22 @@ pub fn collect_proxy_request_started_metrics(scheme: &str, method: &str) {
 
 /// Collects the proxy request failure metrics.
 pub fn collect_proxy_request_failure_metrics() {
-    PROXY_REQUEST_FAILURE_COUNT.with_label_values(&[]).inc();
+    PROXY_REQUEST_FAILURE_COUNT
+        .with_label_values(&[] as &[&str])
+        .inc();
 }
 
 /// Collects the proxy request via dfdaemon metrics.
 pub fn collect_proxy_request_via_dfdaemon_metrics() {
     PROXY_REQUEST_VIA_DFDAEMON_COUNT
-        .with_label_values(&[])
+        .with_label_values(&[] as &[&str])
         .inc();
 }
 
 /// Collects the proxy request rate limited metrics.
 pub fn collect_proxy_request_rate_limited_metrics() {
     PROXY_REQUEST_RATE_LIMITED_COUNT
-        .with_label_values(&[])
+        .with_label_values(&[] as &[&str])
         .inc();
 }
 
@@ -1264,12 +1276,14 @@ pub fn collect_delete_local_task_failure_metrics(typ: i32) {
 
 /// Collects the delete host started metrics.
 pub fn collect_delete_host_started_metrics() {
-    DELETE_HOST_COUNT.with_label_values(&[]).inc();
+    DELETE_HOST_COUNT.with_label_values(&[] as &[&str]).inc();
 }
 
 /// Collects the delete host failure metrics.
 pub fn collect_delete_host_failure_metrics() {
-    DELETE_HOST_FAILURE_COUNT.with_label_values(&[]).inc();
+    DELETE_HOST_FAILURE_COUNT
+        .with_label_values(&[] as &[&str])
+        .inc();
 }
 
 /// Collects the disk metrics.
@@ -1286,9 +1300,11 @@ pub fn collect_disk_metrics(path: &Path) {
     let total_space = stats.total_space();
     let available_space = stats.available_space();
     let usage_space = total_space - available_space;
-    DISK_SPACE.with_label_values(&[]).set(total_space as i64);
+    DISK_SPACE
+        .with_label_values(&[] as &[&str])
+        .set(total_space as i64);
     DISK_USAGE_SPACE
-        .with_label_values(&[])
+        .with_label_values(&[] as &[&str])
         .set(usage_space as i64);
 }
 
@@ -1750,30 +1766,38 @@ mod tests {
 
     #[test]
     fn upload_piece_metrics_move_gauge_and_traffic() {
-        let gauge_before = CONCURRENT_UPLOAD_PIECE_GAUGE.with_label_values(&[]).get();
+        let gauge_before = CONCURRENT_UPLOAD_PIECE_GAUGE
+            .with_label_values(&[] as &[&str])
+            .get();
         collect_upload_piece_started_metrics();
         assert_eq!(
-            CONCURRENT_UPLOAD_PIECE_GAUGE.with_label_values(&[]).get(),
+            CONCURRENT_UPLOAD_PIECE_GAUGE
+                .with_label_values(&[] as &[&str])
+                .get(),
             gauge_before + 1
         );
 
         collect_upload_piece_finished_metrics();
         assert_eq!(
-            CONCURRENT_UPLOAD_PIECE_GAUGE.with_label_values(&[]).get(),
+            CONCURRENT_UPLOAD_PIECE_GAUGE
+                .with_label_values(&[] as &[&str])
+                .get(),
             gauge_before
         );
 
-        let traffic_before = UPLOAD_TRAFFIC.with_label_values(&[]).get();
+        let traffic_before = UPLOAD_TRAFFIC.with_label_values(&[] as &[&str]).get();
         collect_upload_piece_traffic_metrics(1024);
         assert_eq!(
-            UPLOAD_TRAFFIC.with_label_values(&[]).get(),
+            UPLOAD_TRAFFIC.with_label_values(&[] as &[&str]).get(),
             traffic_before + 1024
         );
 
         collect_upload_piece_started_metrics();
         collect_upload_piece_failure_metrics();
         assert_eq!(
-            CONCURRENT_UPLOAD_PIECE_GAUGE.with_label_values(&[]).get(),
+            CONCURRENT_UPLOAD_PIECE_GAUGE
+                .with_label_values(&[] as &[&str])
+                .get(),
             gauge_before
         );
     }
@@ -1930,9 +1954,12 @@ mod tests {
         ];
 
         for (collect, metric) in test_cases {
-            let count_before = metric.with_label_values(&[]).get();
+            let count_before = metric.with_label_values(&[] as &[&str]).get();
             collect();
-            assert_eq!(metric.with_label_values(&[]).get(), count_before + 1);
+            assert_eq!(
+                metric.with_label_values(&[] as &[&str]).get(),
+                count_before + 1
+            );
         }
     }
 
@@ -1957,14 +1984,20 @@ mod tests {
     #[test]
     fn collect_disk_metrics_sets_space_gauges_only_for_an_existing_path() {
         collect_disk_metrics(&std::env::temp_dir());
-        let total_space = DISK_SPACE.with_label_values(&[]).get();
-        let usage_space = DISK_USAGE_SPACE.with_label_values(&[]).get();
+        let total_space = DISK_SPACE.with_label_values(&[] as &[&str]).get();
+        let usage_space = DISK_USAGE_SPACE.with_label_values(&[] as &[&str]).get();
         assert!(total_space > 0);
         assert!((0..=total_space).contains(&usage_space));
 
         collect_disk_metrics(Path::new("/nonexistent/dragonfly-client-metric"));
-        assert_eq!(DISK_SPACE.with_label_values(&[]).get(), total_space);
-        assert_eq!(DISK_USAGE_SPACE.with_label_values(&[]).get(), usage_space);
+        assert_eq!(
+            DISK_SPACE.with_label_values(&[] as &[&str]).get(),
+            total_space
+        );
+        assert_eq!(
+            DISK_USAGE_SPACE.with_label_values(&[] as &[&str]).get(),
+            usage_space
+        );
     }
 
     #[tokio::test]

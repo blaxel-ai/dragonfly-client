@@ -362,12 +362,12 @@ impl Default for Proxy {
 #[derive(Debug, Clone, Default, Validate, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
-    /// The configuration of the dfdaemon's HTTP/HTTPS proxy.
-    #[validate]
+    /// proxy is the configuration of the dfdaemon's HTTP/HTTPS proxy.
+    #[validate(nested)]
     pub proxy: Proxy,
 
-    /// The container runtime configuration.
-    #[validate]
+    /// container_runtime is the container runtime configuration.
+    #[validate(nested)]
     pub container_runtime: ContainerRuntime,
 }
 

@@ -17,7 +17,7 @@
 use dragonfly_client_core::error::{ErrorType, OrErr};
 use dragonfly_client_core::{Error as ClientError, Result as ClientResult};
 use lru::LruCache;
-use rcgen::{Certificate, CertificateParams, KeyPair};
+use rcgen::{CertificateParams, Issuer, KeyPair};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -28,6 +28,9 @@ use tracing::instrument;
 
 /// The default capacity of the certificates cache.
 const DEFAULT_CERTS_CACHE_CAPACITY: usize = 1000;
+
+/// CaCert is a CA certificate together with its signing key, used to sign leaf certificates.
+pub type CaCert = Issuer<'static, KeyPair>;
 
 /// The type of the certificate and private key pair.
 type CertKeyPair = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
@@ -143,7 +146,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 pub fn generate_ca_cert_from_pem(
     ca_cert_path: &PathBuf,
     ca_key_path: &PathBuf,
-) -> ClientResult<Certificate> {
+) -> ClientResult<CaCert> {
     // Load CA certificate and key with PEM format.
     let ca_cert_pem = fs::read(ca_cert_path)?;
     let ca_cert_pem = std::str::from_utf8(&ca_cert_pem)?;
@@ -152,9 +155,8 @@ pub fn generate_ca_cert_from_pem(
 
     // Parse CA certificate and key.
     let key_pair = KeyPair::from_pem(ca_key_pem).or_err(ErrorType::CertificateError)?;
-    let ca_params = CertificateParams::from_ca_cert_pem(ca_cert_pem, key_pair)
-        .or_err(ErrorType::CertificateError)?;
-    let ca_cert = Certificate::from_params(ca_params).or_err(ErrorType::CertificateError)?;
+    let ca_cert =
+        Issuer::from_ca_cert_pem(ca_cert_pem, key_pair).or_err(ErrorType::CertificateError)?;
 
     Ok(ca_cert)
 }
@@ -172,7 +174,7 @@ pub fn generate_cert_from_pem(cert_path: &PathBuf) -> ClientResult<Vec<Certifica
 /// by given subject alternative names with CA certificate.
 #[instrument(skip_all)]
 pub fn generate_self_signed_certs_by_ca_cert(
-    ca_cert: &Certificate,
+    ca_cert: &CaCert,
     host: &str,
     subject_alt_names: Vec<String>,
 ) -> ClientResult<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
@@ -183,12 +185,13 @@ pub fn generate_self_signed_certs_by_ca_cert(
     drop(cache);
 
     // Sign certificate with CA certificate by given subject alternative names.
-    let params = CertificateParams::new(subject_alt_names);
-    let cert = Certificate::from_params(params).or_err(ErrorType::CertificateError)?;
-    let cert_pem = cert
-        .serialize_pem_with_signer(ca_cert)
+    let params = CertificateParams::new(subject_alt_names).or_err(ErrorType::CertificateError)?;
+    let key_pair = KeyPair::generate().or_err(ErrorType::CertificateError)?;
+    let cert = params
+        .signed_by(&key_pair, ca_cert)
         .or_err(ErrorType::CertificateError)?;
-    let key_pem = cert.serialize_private_key_pem();
+    let cert_pem = cert.pem();
+    let key_pem = key_pair.serialize_pem();
 
     // Parse certificate.
     let mut cert_pem_reader = io::BufReader::new(cert_pem.as_bytes());
@@ -216,13 +219,11 @@ pub fn generate_simple_self_signed_certs(
     };
     drop(cache);
 
-    let cert = rcgen::generate_simple_self_signed(subject_alt_names)
-        .or_err(ErrorType::CertificateError)?;
-    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(cert.serialize_private_key_der().into());
-    let certs = vec![cert
-        .serialize_der()
-        .or_err(ErrorType::CertificateError)?
-        .into()];
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(subject_alt_names)
+            .or_err(ErrorType::CertificateError)?;
+    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
+    let certs = vec![cert.der().clone()];
 
     let mut cache = SIMPLE_SELF_SIGNED_CERTS.lock().unwrap();
     cache.push(host.to_string(), (certs.clone(), key.clone_key()));
@@ -350,7 +351,7 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
 
     #[test]
     fn generate_ca_cert_from_pem_requires_matching_pem_files() {
-        let test_cases: Vec<(&str, &str, fn(ClientResult<Certificate>))> = vec![
+        let test_cases: Vec<(&str, &str, fn(ClientResult<CaCert>))> = vec![
             (SERVER_CERT, SERVER_KEY, |result| assert!(result.is_ok())),
             (SERVER_CERT, "not a key", |result| {
                 assert!(matches!(result, Err(ClientError::ExternalError(_))));

@@ -37,8 +37,11 @@ use dragonfly_client_util::{
     http::{hashmap_to_headermap, headermap_to_hashmap},
     id_generator::{repository_revision, ImageIDParameter, TaskIDParameter},
     shutdown,
-    tls::{generate_self_signed_certs_by_ca_cert, generate_simple_self_signed_certs, NoVerifier},
-    types::redacted::RedactedHTTPProxyRequest,
+    tls::{
+        generate_self_signed_certs_by_ca_cert, generate_simple_self_signed_certs, CaCert,
+        NoVerifier,
+    },
+    types::redacted::{redacted_url, RedactedHTTPProxyRequest},
 };
 use futures::TryStreamExt;
 use http_body_util::{combinators::BoxBody, BodyExt, Empty, StreamBody};
@@ -52,7 +55,6 @@ use hyper_util::{
     rt::{tokio::TokioIo, TokioExecutor},
 };
 use leaky_bucket::RateLimiter;
-use rcgen::Certificate;
 use rustls::{RootCertStore, ServerConfig};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -96,7 +98,7 @@ pub struct Proxy {
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
 
     /// CA certificate of the proxy server to sign the self-signed certificate.
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CaCert>>,
 
     /// Request rate limiter of the proxy server.
     request_rate_limiter: Arc<RateLimiter>,
@@ -230,7 +232,7 @@ impl Proxy {
             http_client: Client<HttpConnector, hyper::body::Incoming>,
             https_client:
                 Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-            server_ca_cert: Arc<Option<Certificate>>,
+            server_ca_cert: Arc<Option<CaCert>>,
             request_rate_limiter: Arc<RateLimiter>,
             dynconfig: Arc<Dynconfig>,
         }
@@ -252,8 +254,19 @@ impl Proxy {
             // Wait for a client connection.
             tokio::select! {
                 tcp_accepted = listener.accept() => {
-                    // A new client connection has been established.
-                    let (tcp, remote_address) = tcp_accepted?;
+                    // A new client connection has been established. An
+                    // accept error is the connection's, not the proxy's: log
+                    // it and keep listening rather than end dfdaemon (a
+                    // server that returns an error makes dfdaemon exit); the
+                    // pause keeps a repeating one (EMFILE) from spinning.
+                    let (tcp, remote_address) = match tcp_accepted {
+                        Ok(accepted) => accepted,
+                        Err(err) => {
+                            error!("failed to accept proxy connection: {}", err);
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
 
                     // Disable Nagle so the short tail segment of each response is sent
                     // immediately instead of waiting for the in-flight data to be acked.
@@ -308,13 +321,13 @@ pub async fn handler(
     request: Request<hyper::body::Incoming>,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CaCert>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
     remote_ip: std::net::IpAddr,
 ) -> ClientResult<Response> {
     // Span record the url and method.
-    Span::current().record("url", request.uri().to_string().as_str());
+    Span::current().record("url", redacted_url(&request.uri().to_string()));
     Span::current().record("method", request.method().as_str());
     Span::current().record("remote_ip", remote_ip.to_string().as_str());
 
@@ -432,7 +445,7 @@ pub async fn registry_mirror_https_handler(
     remote_ip: std::net::IpAddr,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CaCert>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<Response> {
@@ -593,7 +606,7 @@ pub async fn https_handler(
     remote_ip: std::net::IpAddr,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CaCert>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<Response> {
@@ -655,7 +668,7 @@ async fn upgraded_tunnel(
     remote_ip: std::net::IpAddr,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
-    server_ca_cert: Arc<Option<Certificate>>,
+    server_ca_cert: Arc<Option<CaCert>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<()> {
@@ -736,7 +749,7 @@ pub async fn upgraded_handler(
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<Response> {
     // Span record the url and method.
-    Span::current().record("url", request.uri().to_string().as_str());
+    Span::current().record("url", redacted_url(&request.uri().to_string()));
     Span::current().record("method", request.method().as_str());
     Span::current().record("remote_ip", remote_ip.to_string().as_str());
 

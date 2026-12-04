@@ -70,7 +70,7 @@ use dragonfly_client_util::{
     },
     ratelimiter::bbr::BBR,
     shutdown,
-    types::redacted::{RedactedDownload, RedactedDownloadPersistentTaskRequest},
+    types::redacted::{redacted_url, RedactedDownload, RedactedDownloadPersistentTaskRequest},
 };
 use hyper_util::rt::TokioIo;
 use opentelemetry::Context;
@@ -367,7 +367,7 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
         Span::current().record("host_id", host_id.as_str());
         Span::current().record("task_id", task_id.as_str());
         Span::current().record("peer_id", peer_id.as_str());
-        Span::current().record("url", download.url.clone());
+        Span::current().record("url", redacted_url(&download.url));
         Span::current().record(
             "remote_ip",
             download.remote_ip.clone().unwrap_or_default().as_str(),
@@ -909,7 +909,7 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
 
         // Span record the task id and url.
         Span::current().record("task_id", request.task_id.as_str());
-        Span::current().record("url", request.url.as_str());
+        Span::current().record("url", redacted_url(&request.url));
         Span::current().record(
             "remote_ip",
             request.remote_ip.clone().unwrap_or_default().as_str(),
@@ -2345,9 +2345,22 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
 
         self.task
             .set_gc_exempt(task_id.as_str(), request.exempt)
-            .map_err(|err| {
-                error!("set gc exemption for task {}: {}", task_id, err);
-                Status::internal(err.to_string())
+            .map_err(|err| match &err {
+                // Not a failure of the daemon: the task was evicted (task TTL)
+                // or deleted (image-cleaner) while its image directory, and
+                // the task id recorded in it, are still on the host. The
+                // caller sets and clears the flag at every VM start and stop,
+                // so at error level, with an Internal status, this was 1.7
+                // million log lines a day in prod. NotFound lets the caller
+                // tell it from a real failure.
+                ClientError::TaskNotFound(_) => {
+                    info!("set gc exemption for task {}: {}", task_id, err);
+                    Status::not_found(err.to_string())
+                }
+                _ => {
+                    error!("set gc exemption for task {}: {}", task_id, err);
+                    Status::internal(err.to_string())
+                }
             })?;
 
         Ok(Response::new(()))

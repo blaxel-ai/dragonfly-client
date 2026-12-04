@@ -25,11 +25,11 @@ use dragonfly_api::dfdaemon::v2::{
     dfdaemon_download_server::{
         DfdaemonDownload, DfdaemonDownloadServer as DfdaemonDownloadGRPCServer,
     },
-    DeleteCacheTaskRequest, DeleteLocalTaskRequest, DeleteTaskRequest, DownloadCacheTaskRequest,
-    DownloadCacheTaskResponse, DownloadPersistentCacheTaskRequest,
-    DownloadPersistentCacheTaskResponse, DownloadPersistentTaskRequest,
-    DownloadPersistentTaskResponse, DownloadTaskRequest, DownloadTaskResponse, Entry,
-    ExemptTaskFromGcRequest, ListLocalPersistentCacheTasksRequest,
+    DeleteCacheTaskRequest, DeleteImageRequest, DeleteImageResponse, DeleteLocalTaskRequest,
+    DeleteTaskRequest, DownloadCacheTaskRequest, DownloadCacheTaskResponse,
+    DownloadPersistentCacheTaskRequest, DownloadPersistentCacheTaskResponse,
+    DownloadPersistentTaskRequest, DownloadPersistentTaskResponse, DownloadTaskRequest,
+    DownloadTaskResponse, Entry, ExemptTaskFromGcRequest, ListLocalPersistentCacheTasksRequest,
     ListLocalPersistentCacheTasksResponse, ListLocalPersistentTasksRequest,
     ListLocalPersistentTasksResponse, ListLocalTasksRequest, ListLocalTasksResponse,
     ListTaskEntriesRequest, ListTaskEntriesResponse,
@@ -62,9 +62,12 @@ use dragonfly_client_metric::{
     collect_upload_task_finished_metrics, collect_upload_task_started_metrics,
 };
 use dragonfly_client_util::{
-    digest::{is_blob_url, verify_file_digest, Digest},
+    digest::{is_blob_digest_url, is_manifest_digest_url, verify_file_digest, Digest},
     http::{hashmap_to_headermap, headermap_to_hashmap, parse_range_header},
-    id_generator::{PersistentCacheTaskIDParameter, PersistentTaskIDParameter, TaskIDParameter},
+    id_generator::{
+        repository_revision, ImageIDParameter, PersistentCacheTaskIDParameter,
+        PersistentTaskIDParameter, TaskIDParameter,
+    },
     ratelimiter::bbr::BBR,
     shutdown,
     types::redacted::{RedactedDownload, RedactedDownloadPersistentTaskRequest},
@@ -86,19 +89,13 @@ use tonic::{
     transport::{Channel, Endpoint, Server, Uri},
     Code, Request, Response, Status,
 };
-use tower::util::option_layer;
-use tower::{
-    buffer::BufferLayer,
-    limit::rate::RateLimitLayer,
-    load_shed::{error::Overloaded, LoadShedLayer},
-    service_fn, ServiceBuilder,
-};
+use tower::service_fn;
 use tracing::{debug, error, info, instrument, warn, Instrument, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use url::Url;
 
 use super::interceptor::{ExtractTracingInterceptor, InjectTracingInterceptor};
-use super::middleware::BBRLayer;
+use super::middleware::rate_limit;
 
 /// gRPC Unix server for download operations.
 pub struct DfdaemonDownloadServer {
@@ -205,28 +202,14 @@ impl DfdaemonDownloadServer {
             .http2_keepalive_timeout(Some(super::HTTP2_KEEP_ALIVE_TIMEOUT))
             .initial_stream_window_size(super::INITIAL_WINDOW_SIZE)
             .initial_connection_window_size(super::INITIAL_CONNECTION_WINDOW_SIZE)
-            .layer(option_layer(self.bbr.clone().map(BBRLayer::new)))
-            .layer(
-                ServiceBuilder::new()
-                    .map_err(|err: Box<dyn std::error::Error + Send + Sync>| {
-                        if err.is::<Overloaded>() {
-                            Status::resource_exhausted(
-                                "server is overloaded: too many requests, please retry later",
-                            )
-                        } else {
-                            Status::internal(err.to_string())
-                        }
-                    })
-                    .layer(LoadShedLayer::new())
-            )
-            .layer(BufferLayer::new(self.config.download.server.request_buffer_size))
-            .layer(RateLimitLayer::new(
-                self.config.download.server.request_rate_limit,
-                Duration::from_secs(1),
-            ))
             .add_service(reflection)
             .add_service(health_service)
-            .add_service(service)
+            .add_service(rate_limit(
+                service,
+                self.config.download.server.request_rate_limit,
+                self.config.download.server.request_buffer_size,
+                self.bbr.clone(),
+            ))
             .serve_with_incoming_shutdown(uds_stream, async move {
                 // When the grpc server is started, notify the barrier. If the shutdown signal is received
                 // before barrier is waited successfully, the server will shutdown immediately.
@@ -350,22 +333,22 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
             .task_id(
                 if let Some(content) = download.content_for_calculating_task_id.clone() {
                     TaskIDParameter::Content(content)
-                } else if download.enable_task_id_based_blob_digest && is_blob_url(&download.url) {
+                } else if download.enable_task_id_based_blob_digest
+                    && is_blob_digest_url(&download.url)
+                {
                     TaskIDParameter::BlobDigestBased(download.url.clone())
+                } else if download.enable_task_id_based_blob_digest
+                    && is_manifest_digest_url(&download.url)
+                {
+                    TaskIDParameter::ManifestDigestBased(download.url.clone())
                 } else {
-                    let revision = download
-                        .hugging_face
-                        .as_ref()
-                        .map(|hf| hf.revision.clone())
-                        .or_else(|| download.model_scope.as_ref().map(|ms| ms.revision.clone()));
-
                     TaskIDParameter::URLBased {
                         url: download.url.clone(),
                         piece_length: download.piece_length,
                         tag: download.tag.clone(),
                         application: download.application.clone(),
                         filtered_query_params: download.filtered_query_params.clone(),
-                        revision,
+                        revision: repository_revision(&download),
                     }
                 },
             )
@@ -421,6 +404,10 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
                         return Err(Status::internal(err.to_string()));
                     }
                 }
+            }
+            Err(err @ ClientError::ValidationError(_)) => {
+                error!("download started failed by validation: {}", err);
+                return Err(Status::invalid_argument(err.to_string()));
             }
             Err(err) => {
                 error!("download started failed: {}", err);
@@ -632,6 +619,7 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
 
                                     if let Err(err) =
                                         verify_file_digest(digest, Path::new(output_path.as_str()))
+                                            .await
                                     {
                                         error!("verify file digest: {}", err);
                                         handle_error(&out_stream_tx, err).await;
@@ -747,7 +735,9 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
                     );
                 }
                 // If the task is already prefetched, ignore the error.
-                Err(ClientError::InvalidState(_)) => debug!("task is already prefetched"),
+                Err(err @ ClientError::InvalidState(_)) => {
+                    debug!("task is already prefetched: {}", err)
+                }
                 Err(err) => {
                     error!("prefetch task started: {}", err);
                 }
@@ -959,6 +949,7 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
                 hdfs: request.hdfs.clone(),
                 hugging_face: request.hugging_face.clone(),
                 model_scope: request.model_scope.clone(),
+                open_csg: request.open_csg.clone(),
             })
             .await
             .map_err(|err| {
@@ -1027,7 +1018,12 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
                 collect_delete_task_failure_metrics(TaskType::Standard as i32);
 
                 error!("delete task: {}", err);
-                Status::internal(err.to_string())
+                match err {
+                    ClientError::TaskNotFound(id) => {
+                        Status::not_found(format!("task not found: {id}"))
+                    }
+                    _ => Status::internal(err.to_string()),
+                }
             })?;
 
         Ok(Response::new(()))
@@ -1074,10 +1070,74 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
                 collect_delete_local_task_failure_metrics(TaskType::Standard as i32);
 
                 error!("delete local task: {}", err);
-                Status::internal(err.to_string())
+                match err {
+                    ClientError::TaskNotFound(id) => {
+                        Status::not_found(format!("local task not found: {id}"))
+                    }
+                    _ => Status::internal(err.to_string()),
+                }
             })?;
 
         Ok(Response::new(()))
+    }
+
+    /// Deletes the tasks of the image which are not referenced by other images in
+    /// the peer, and returns the deleted and retained task ids.
+    #[instrument(skip_all, fields(host_id, image_id, remote_ip))]
+    async fn delete_image(
+        &self,
+        request: Request<DeleteImageRequest>,
+    ) -> Result<Response<DeleteImageResponse>, Status> {
+        // If the parent context is set, use it as the parent context for the span.
+        if let Some(parent_ctx) = request.extensions().get::<Context>() {
+            let _ = Span::current().set_parent(parent_ctx.clone());
+        };
+
+        // Clone the request.
+        let request = request.into_inner();
+
+        // Generate the host id.
+        let host_id = self.task.id_generator.host_id();
+
+        // Generate the image id by the manifest url.
+        let image_id = self
+            .task
+            .id_generator
+            .image_id(ImageIDParameter::ManifestURLBased(request.url.clone()))
+            .map_err(|e| {
+                error!("generate image id: {}", e);
+                Status::invalid_argument(e.to_string())
+            })?;
+
+        // Span record the host id, image id and remote ip.
+        Span::current().record("host_id", host_id.as_str());
+        Span::current().record("image_id", image_id.as_str());
+        Span::current().record(
+            "remote_ip",
+            request.remote_ip.clone().unwrap_or_default().as_str(),
+        );
+
+        // Delete all the platforms of the image if the platform is not specified or empty.
+        let platform = request
+            .platform
+            .as_deref()
+            .filter(|platform| !platform.is_empty());
+        info!(
+            "delete image {} {:?} in download server",
+            request.url, platform
+        );
+
+        // Delete the image from the local storage.
+        let response = self
+            .task
+            .delete_image(&image_id, platform, host_id.as_str())
+            .await
+            .map_err(|err| {
+                error!("delete image: {}", err);
+                Status::internal(err.to_string())
+            })?;
+
+        Ok(Response::new(response))
     }
 
     /// Deletes the host from the scheduler, and the scheduler will delete all peers associated
@@ -1404,6 +1464,7 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
 
                                 if let Err(err) =
                                     verify_file_digest(digest, Path::new(output_path.as_str()))
+                                        .await
                                 {
                                     error!("verify file digest: {}", err);
                                     handle_error(&out_stream_tx, err).await;
@@ -1961,6 +2022,7 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
 
                                 if let Err(err) =
                                     verify_file_digest(digest, Path::new(output_path.as_str()))
+                                        .await
                                 {
                                     error!("verify file digest: {}", err);
                                     handle_error(&out_stream_tx, err).await;
@@ -2303,7 +2365,7 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
         &self,
         _request: Request<DownloadCacheTaskRequest>,
     ) -> Result<Response<Self::DownloadCacheTaskStream>, Status> {
-        todo!();
+        Err(Status::unimplemented("download_cache_task"))
     }
 
     /// Stats the cache task metadata.
@@ -2312,7 +2374,7 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
         &self,
         _request: Request<DfdaemonStatCacheTaskRequest>,
     ) -> Result<Response<CacheTask>, Status> {
-        todo!();
+        Err(Status::unimplemented("stat_cache_task"))
     }
 
     /// Deletes the cache task.
@@ -2321,7 +2383,7 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
         &self,
         _request: Request<DeleteCacheTaskRequest>,
     ) -> Result<Response<()>, Status> {
-        todo!();
+        Err(Status::unimplemented("delete_cache_task"))
     }
 }
 
@@ -2499,6 +2561,18 @@ impl DfdaemonDownloadClient {
         let request = Self::make_request(request);
         self.client.clone().delete_local_task(request).await?;
         Ok(())
+    }
+
+    /// Deletes the tasks of the image which are not referenced by other images in
+    /// the local storage.
+    #[instrument(skip_all)]
+    pub async fn delete_image(
+        &self,
+        request: DeleteImageRequest,
+    ) -> ClientResult<DeleteImageResponse> {
+        let request = Self::make_request(request);
+        let response = self.client.clone().delete_image(request).await?;
+        Ok(response.into_inner())
     }
 
     /// Downloads the persistent task for downloading by user.

@@ -29,8 +29,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::fs;
 use tokio::net::lookup_host;
+use tokio::task::JoinSet;
 use tonic_health::pb::health_check_response::ServingStatus;
-use tracing::{error, info, instrument};
+use tracing::{error, info, instrument, Instrument};
 use url::Url;
 
 use dragonfly_client_config::dfdaemon::{
@@ -153,7 +154,7 @@ impl Local {
         };
 
         // Filter out the unhealthy schedulers by health check.
-        let available_schedulers = self.get_available_schedulers(&schedulers).await?;
+        let available_schedulers = Self::get_available_schedulers(&self.config, &schedulers).await;
         if available_schedulers.is_empty() {
             return Err(Error::AvailableSchedulersNotFound);
         }
@@ -169,73 +170,102 @@ impl Local {
 
     /// Gets the available schedulers by checking the health of each scheduler
     /// and filtering out the unhealthy ones.
+    /// Checks the health of the schedulers concurrently and returns the serving
+    /// ones in their original order.
     #[instrument(skip_all)]
     async fn get_available_schedulers(
-        &self,
+        config: &Arc<DfdaemonConfig>,
         schedulers: &[ManagerScheduler],
-    ) -> Result<Vec<ManagerScheduler>> {
-        let mut available_schedulers: Vec<ManagerScheduler> = Vec::new();
-        for scheduler in schedulers {
-            let addr = format_url(
-                if self.config.scheduler.tls {
-                    "https"
-                } else {
-                    "http"
-                },
-                IpAddr::from_str(&scheduler.ip)?,
-                scheduler.port as u16,
+    ) -> Vec<ManagerScheduler> {
+        let mut join_set = JoinSet::new();
+        for (i, scheduler) in schedulers.iter().enumerate() {
+            let config = config.clone();
+            let scheduler = scheduler.clone();
+            join_set.spawn(
+                async move {
+                    (
+                        i,
+                        Self::check_health(&config, &scheduler)
+                            .await
+                            .then_some(scheduler),
+                    )
+                }
+                .in_current_span(),
             );
-            let domain_name = Url::parse(addr.as_str())?
-                .host_str()
-                .ok_or(Error::InvalidParameter)
-                .inspect_err(|_err| {
-                    error!("invalid address: {}", addr);
-                })?
-                .to_string();
+        }
 
-            let skip_tls_verification =
-                self.config.scheduler.tls && self.config.scheduler.skip_tls_verification;
-            let client_tls_config = if skip_tls_verification {
-                None
-            } else {
-                self.config
-                    .scheduler
-                    .load_client_tls_config(domain_name.as_str())
-                    .await?
-            };
-
-            // Check the health of the scheduler.
-            let health_client =
-                match HealthClient::new(&addr, client_tls_config, skip_tls_verification).await {
-                    Ok(client) => client,
-                    Err(err) => {
-                        error!(
-                            "create health client for scheduler {}:{} failed: {}",
-                            scheduler.ip, scheduler.port, err
-                        );
-                        continue;
-                    }
-                };
-
-            match health_client.check().await {
-                Ok(resp) => {
-                    if resp.status == ServingStatus::Serving as i32 {
-                        available_schedulers.push(scheduler.clone());
-                    }
-                }
-                Err(err) => {
-                    error!("check scheduler health failed: {}", err);
-                    continue;
-                }
+        let mut healthy = vec![None; schedulers.len()];
+        while let Some(result) = join_set.join_next().await {
+            match result {
+                Ok((i, scheduler)) => healthy[i] = scheduler,
+                Err(err) => error!("check scheduler health failed: {}", err),
             }
         }
 
-        Ok(available_schedulers)
+        healthy.into_iter().flatten().collect()
     }
 
-    /// Resolves the scheduler address to the list of schedulers via DNS. The
-    /// resolved addresses are sorted to keep the scheduler selection stable
-    /// across refreshes, and IPv4 addresses are preferred on dual-stack hosts.
+    /// Returns whether the scheduler is serving, a scheduler that cannot be
+    /// addressed or checked is logged and treated as not serving.
+    async fn check_health(config: &DfdaemonConfig, scheduler: &ManagerScheduler) -> bool {
+        let ip = match IpAddr::from_str(&scheduler.ip) {
+            Ok(ip) => ip,
+            Err(err) => {
+                error!("invalid ip {} of scheduler: {}", scheduler.ip, err);
+                return false;
+            }
+        };
+
+        let addr = format_url(config.scheduler.scheme(), ip, scheduler.port as u16);
+        let Some(domain_name) = Url::parse(&addr)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+        else {
+            error!("invalid address: {}", addr);
+            return false;
+        };
+
+        let skip_tls_verification = config.scheduler.tls && config.scheduler.skip_tls_verification;
+        let client_tls_config = if skip_tls_verification {
+            None
+        } else {
+            match config.scheduler.load_client_tls_config(&domain_name).await {
+                Ok(client_tls_config) => client_tls_config,
+                Err(err) => {
+                    error!(
+                        "load client tls config for scheduler {} failed: {}",
+                        addr, err
+                    );
+                    return false;
+                }
+            }
+        };
+
+        let health_client =
+            match HealthClient::new(&addr, client_tls_config, skip_tls_verification).await {
+                Ok(health_client) => health_client,
+                Err(err) => {
+                    error!(
+                        "create health client for scheduler {} failed: {}",
+                        addr, err
+                    );
+                    return false;
+                }
+            };
+
+        match health_client.check().await {
+            Ok(resp) if resp.status == ServingStatus::Serving as i32 => true,
+            Ok(resp) => {
+                error!("scheduler {} is not serving: {}", addr, resp.status);
+                false
+            }
+            Err(err) => {
+                error!("check scheduler {} health failed: {}", addr, err);
+                false
+            }
+        }
+    }
+
     #[instrument(skip_all)]
     async fn resolve_schedulers(&self, addr: &str) -> Result<Vec<ManagerScheduler>> {
         let mut socket_addrs: Vec<SocketAddr> = lookup_host(addr)
@@ -294,15 +324,25 @@ impl Local {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use tokio_stream::wrappers::TcpListenerStream;
+    #![allow(clippy::type_complexity)]
 
-    /// Creates a new local backend with the default dfdaemon configuration.
-    fn new_local(path: PathBuf) -> Local {
-        Local::new(Arc::new(DfdaemonConfig::default()), path)
+    use super::*;
+    use dragonfly_client_core::error::ExternalError;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+    use tonic_health::pb::health_server::{Health, HealthServer};
+    use tonic_health::pb::{HealthCheckRequest, HealthCheckResponse};
+
+    async fn dynconfig(dir: &Path, content: Option<&str>) -> PathBuf {
+        let path = dir.join("dynconfig.yaml");
+        if let Some(content) = content {
+            fs::write(&path, content).await.unwrap();
+        }
+
+        path
     }
 
-    /// Spawns a grpc health server with serving status on a random local port.
     async fn spawn_health_server() -> SocketAddr {
         let (health_reporter, health_service) = tonic_health::server::health_reporter();
         health_reporter
@@ -322,9 +362,76 @@ mod tests {
         addr
     }
 
+    async fn spawn_not_serving_health_server() -> SocketAddr {
+        let (health_reporter, health_service) = tonic_health::server::health_reporter();
+        health_reporter
+            .set_service_status("", tonic_health::ServingStatus::NotServing)
+            .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(health_service)
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        addr
+    }
+
+    struct SlowHealth(Duration);
+
+    #[tonic::async_trait]
+    impl Health for SlowHealth {
+        async fn check(
+            &self,
+            _request: tonic::Request<HealthCheckRequest>,
+        ) -> std::result::Result<tonic::Response<HealthCheckResponse>, tonic::Status> {
+            tokio::time::sleep(self.0).await;
+            Ok(tonic::Response::new(HealthCheckResponse {
+                status: ServingStatus::Serving as i32,
+            }))
+        }
+
+        type WatchStream = ReceiverStream<std::result::Result<HealthCheckResponse, tonic::Status>>;
+
+        async fn watch(
+            &self,
+            _request: tonic::Request<HealthCheckRequest>,
+        ) -> std::result::Result<tonic::Response<Self::WatchStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("watch"))
+        }
+    }
+
+    async fn spawn_slow_health_server(delay: Duration) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(HealthServer::new(SlowHealth(delay)))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        addr
+    }
+
+    fn scheduler(ip: &str, port: u16) -> ManagerScheduler {
+        ManagerScheduler {
+            ip: ip.to_string(),
+            port: port as i32,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn deserialize_local_config_correctly() {
-        let yaml = r#"
+    fn config_deserializes_block_lists_and_defaults() {
+        let test_cases: Vec<(&str, fn(Config))> = vec![
+            (
+                r#"
 scheduler:
   addr: 'scheduler-headless.default.svc:8002'
 clientConfig:
@@ -363,65 +470,227 @@ seedClientConfig:
         urls: []
         tags: []
         priorities: []
-"#;
+"#,
+                |config| {
+                    assert_eq!(config.scheduler.addr, "scheduler-headless.default.svc:8002");
+                    let block_list = config.client_config.unwrap().block_list.unwrap();
+                    assert_eq!(
+                        block_list
+                            .task
+                            .unwrap()
+                            .download
+                            .unwrap()
+                            .applications
+                            .unwrap(),
+                        vec!["blocked-app".to_string()]
+                    );
+                    assert!(block_list.persistent_task.is_some());
+                    assert!(block_list.persistent_cache_task.is_some());
+                    assert!(config.seed_client_config.unwrap().block_list.is_some());
+                },
+            ),
+            (
+                "scheduler:\n  addr: 'scheduler-headless.default.svc:8002'\n",
+                |config| {
+                    assert_eq!(config.scheduler.addr, "scheduler-headless.default.svc:8002");
+                    assert!(config.scheduler.addrs.is_none());
+                    assert!(config.client_config.is_none());
+                    assert!(config.seed_client_config.is_none());
+                },
+            ),
+            ("scheduler:\n  addrs: ['192.168.1.10:8002']\n", |config| {
+                assert_eq!(
+                    config.scheduler.addr,
+                    default_local_dynconfig_scheduler_addr()
+                );
+                assert_eq!(
+                    config.scheduler.addrs,
+                    Some(vec!["192.168.1.10:8002".to_string()])
+                );
+            }),
+        ];
 
-        let config: Config = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(config.scheduler.addr, "scheduler-headless.default.svc:8002");
+        for (yaml, expect) in test_cases {
+            let config: Config = serde_yaml::from_str(yaml).unwrap();
+            expect(config);
+        }
+    }
 
-        let block_list = config.client_config.unwrap().block_list.unwrap();
-        assert_eq!(
-            block_list
-                .task
-                .unwrap()
-                .download
-                .unwrap()
-                .applications
-                .unwrap(),
-            vec!["blocked-app".to_string()]
+    #[tokio::test]
+    async fn generate_default_writes_the_file_only_when_missing() {
+        let existing = "scheduler:\n  addr: 'scheduler-headless.default.svc:8002'\n";
+
+        let test_cases = vec![
+            (None, serde_yaml::to_string(&Config::default()).unwrap()),
+            (Some(existing), existing.to_string()),
+        ];
+
+        for (existing, expected) in test_cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dynconfig(dir.path(), existing).await;
+            Local::new(Arc::new(DfdaemonConfig::default()), path.clone())
+                .generate_default()
+                .await
+                .unwrap();
+
+            let content = fs::read_to_string(&path).await.unwrap();
+            assert_eq!(content, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_discovers_healthy_schedulers() {
+        let health_addr_a = spawn_health_server().await;
+        let health_addr_b = spawn_health_server().await;
+        let port_a = health_addr_a.port() as i32;
+        let port_b = health_addr_b.port() as i32;
+
+        let test_cases: Vec<(String, fn(&Data, i32, i32))> = vec![
+            (
+                format!("scheduler:\n  addr: 'localhost:{port_a}'\n"),
+                |data, port_a, _| {
+                    assert!(!data.available_schedulers.is_empty());
+                    assert!(data
+                        .available_schedulers
+                        .iter()
+                        .all(|scheduler| scheduler.port == port_a));
+                    assert!(data.available_scheduler_cluster_id.is_none());
+                },
+            ),
+            (
+                format!(
+                    "scheduler:\n  addrs:\n    - '{health_addr_b}'\n    - '{health_addr_a}'\n    - '{health_addr_a}'\n"
+                ),
+                |data, port_a, port_b| {
+                    let mut expected_ports = vec![port_a, port_b];
+                    expected_ports.sort();
+                    let ports: Vec<i32> = data
+                        .available_schedulers
+                        .iter()
+                        .map(|scheduler| scheduler.port)
+                        .collect();
+                    assert_eq!(data.schedulers.schedulers.len(), 2);
+                    assert_eq!(ports, expected_ports);
+                },
+            ),
+            (
+                format!("scheduler:\n  addrs:\n    - '{health_addr_a}'\n    - '127.0.0.1:1'\n"),
+                |data, port_a, _| {
+                    let ports: Vec<i32> = data
+                        .available_schedulers
+                        .iter()
+                        .map(|scheduler| scheduler.port)
+                        .collect();
+                    assert_eq!(data.schedulers.schedulers.len(), 2);
+                    assert_eq!(ports, vec![port_a]);
+                },
+            ),
+            (
+                format!("scheduler:\n  addr: 'localhost:1'\n  addrs:\n    - '{health_addr_a}'\n"),
+                |data, port_a, _| {
+                    assert_eq!(data.available_schedulers.len(), 1);
+                    assert_eq!(data.available_schedulers[0].ip, "127.0.0.1");
+                    assert_eq!(data.available_schedulers[0].port, port_a);
+                },
+            ),
+        ];
+
+        for (content, expect) in test_cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dynconfig(dir.path(), Some(&content)).await;
+            let data = Local::new(Arc::new(DfdaemonConfig::default()), path)
+                .refresh()
+                .await
+                .unwrap();
+            expect(&data, port_a, port_b);
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_fails_on_invalid_config_or_unhealthy_schedulers() {
+        let test_cases: Vec<(Option<&str>, fn(Option<Error>))> = vec![
+            (None, |err| {
+                assert!(matches!(err, Some(Error::IO(_))));
+            }),
+            (Some("scheduler: ["), |err| {
+                assert!(matches!(
+                    err,
+                    Some(Error::ExternalError(ExternalError {
+                        etype: ErrorType::ConfigError,
+                        ..
+                    }))
+                ));
+            }),
+            (Some("scheduler:\n  addr: ''\n"), |err| {
+                assert!(matches!(err, Some(Error::InvalidParameter)));
+            }),
+            (Some("scheduler:\n  addr: ''\n  addrs: []\n"), |err| {
+                assert!(matches!(err, Some(Error::InvalidParameter)));
+            }),
+            (
+                Some("scheduler:\n  addrs:\n    - '192.168.1.10'\n"),
+                |err| {
+                    assert!(matches!(err, Some(Error::NetAddrParseError(_))));
+                },
+            ),
+            (Some("scheduler:\n  addrs:\n    - '127.0.0.1:1'\n"), |err| {
+                assert!(matches!(err, Some(Error::AvailableSchedulersNotFound)));
+            }),
+        ];
+
+        for (content, expect) in test_cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dynconfig(dir.path(), content).await;
+            let result = Local::new(Arc::new(DfdaemonConfig::default()), path)
+                .refresh()
+                .await;
+            expect(result.err());
+        }
+    }
+
+    #[tokio::test]
+    async fn check_health_rejects_unaddressable_or_unhealthy_schedulers() {
+        let config = DfdaemonConfig::default();
+        let serving = spawn_health_server().await;
+        let not_serving = spawn_not_serving_health_server().await;
+
+        let test_cases = vec![
+            (scheduler("invalid", serving.port()), false),
+            (scheduler("127.0.0.1", 1), false),
+            (scheduler("127.0.0.1", not_serving.port()), false),
+            (scheduler("127.0.0.1", serving.port()), true),
+        ];
+
+        for (scheduler, expected) in test_cases {
+            assert_eq!(Local::check_health(&config, &scheduler).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_available_schedulers_checks_concurrently() {
+        let config = Arc::new(DfdaemonConfig::default());
+        let delay = Duration::from_millis(500);
+        let mut schedulers = Vec::new();
+        for _ in 0..4 {
+            let addr = spawn_slow_health_server(delay).await;
+            schedulers.push(scheduler("127.0.0.1", addr.port()));
+        }
+
+        let start = Instant::now();
+        let available_schedulers = Local::get_available_schedulers(&config, &schedulers).await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(available_schedulers, schedulers);
+        assert!(elapsed < delay * 3, "elapsed: {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn resolve_schedulers_prefers_ipv4() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Local::new(
+            Arc::new(DfdaemonConfig::default()),
+            dir.path().join("dynconfig.yaml"),
         );
-        assert!(block_list.persistent_task.is_some());
-        assert!(block_list.persistent_cache_task.is_some());
-        assert!(config.seed_client_config.unwrap().block_list.is_some());
-    }
-
-    #[test]
-    fn deserialize_local_config_with_defaults() {
-        let yaml = r#"
-scheduler:
-  addr: 'scheduler-headless.default.svc:8002'
-"#;
-
-        let config: Config = serde_yaml::from_str(yaml).unwrap();
-        assert!(config.client_config.is_none());
-        assert!(config.seed_client_config.is_none());
-    }
-
-    #[tokio::test]
-    async fn refresh_should_resolve_schedulers() {
-        let health_addr = spawn_health_server().await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynconfig.yaml");
-        tokio::fs::write(
-            &path,
-            format!("scheduler:\n  addr: 'localhost:{}'\n", health_addr.port()),
-        )
-        .await
-        .unwrap();
-
-        let local = new_local(path);
-        let data = local.refresh().await.unwrap();
-        assert!(!data.available_schedulers.is_empty());
-        assert!(data
-            .available_schedulers
-            .iter()
-            .all(|scheduler| scheduler.port == health_addr.port() as i32));
-        assert!(data.available_scheduler_cluster_id.is_none());
-    }
-
-    #[tokio::test]
-    async fn resolve_schedulers_should_prefer_ipv4() {
-        let dir = tempfile::tempdir().unwrap();
-        let local = new_local(dir.path().join("dynconfig.yaml"));
 
         let schedulers = local.resolve_schedulers("localhost:8002").await.unwrap();
         assert!(!schedulers.is_empty());
@@ -430,150 +699,32 @@ scheduler:
             .all(|scheduler| IpAddr::from_str(&scheduler.ip).unwrap().is_ipv4()));
     }
 
-    #[tokio::test]
-    async fn generate_default_should_create_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynconfig.yaml");
+    #[test]
+    fn parse_schedulers_sorts_and_dedups_addrs() {
+        let addrs: Vec<String> = [
+            "[::1]:8002",
+            "127.0.0.2:8002",
+            "127.0.0.1:8003",
+            "127.0.0.1:8002",
+            "127.0.0.1:8002",
+        ]
+        .iter()
+        .map(|addr| addr.to_string())
+        .collect();
 
-        let local = new_local(path.clone());
-        local.generate_default().await.unwrap();
-
-        let content = tokio::fs::read_to_string(&path).await.unwrap();
-        let config: Config = serde_yaml::from_str(&content).unwrap();
-        assert_eq!(
-            config.scheduler.addr,
-            default_local_dynconfig_scheduler_addr()
-        );
-    }
-
-    #[tokio::test]
-    async fn generate_default_should_keep_existing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynconfig.yaml");
-        let existing = "scheduler:\n  addr: 'scheduler-headless.default.svc:8002'\n";
-        tokio::fs::write(&path, existing).await.unwrap();
-
-        let local = new_local(path.clone());
-        local.generate_default().await.unwrap();
-
-        let content = tokio::fs::read_to_string(&path).await.unwrap();
-        assert_eq!(content, existing);
-    }
-
-    #[tokio::test]
-    async fn refresh_should_use_static_scheduler_addrs() {
-        let health_addr_a = spawn_health_server().await;
-        let health_addr_b = spawn_health_server().await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynconfig.yaml");
-        tokio::fs::write(
-            &path,
-            format!(
-                "scheduler:\n  addrs:\n    - '{health_addr_b}'\n    - '{health_addr_a}'\n    - '{health_addr_a}'\n"
-            ),
-        )
-        .await
-        .unwrap();
-
-        let local = new_local(path);
-        let data = local.refresh().await.unwrap();
-        let mut expected_ports = vec![health_addr_a.port() as i32, health_addr_b.port() as i32];
-        expected_ports.sort();
-
-        let ports: Vec<i32> = data
-            .available_schedulers
+        let schedulers = Local::parse_schedulers(&addrs).unwrap();
+        let schedulers: Vec<(&str, i32)> = schedulers
             .iter()
-            .map(|scheduler| scheduler.port)
+            .map(|scheduler| (scheduler.ip.as_str(), scheduler.port))
             .collect();
-        assert_eq!(ports, expected_ports);
-        assert_eq!(data.schedulers.schedulers.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn refresh_should_filter_unhealthy_schedulers() {
-        let health_addr = spawn_health_server().await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynconfig.yaml");
-        tokio::fs::write(
-            &path,
-            format!("scheduler:\n  addrs:\n    - '{health_addr}'\n    - '127.0.0.1:1'\n"),
-        )
-        .await
-        .unwrap();
-
-        let local = new_local(path);
-        let data = local.refresh().await.unwrap();
-        assert_eq!(data.schedulers.schedulers.len(), 2);
-        assert_eq!(data.available_schedulers.len(), 1);
-        assert_eq!(data.available_schedulers[0].port, health_addr.port() as i32);
-    }
-
-    #[tokio::test]
-    async fn refresh_should_fail_when_schedulers_unhealthy() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynconfig.yaml");
-        tokio::fs::write(&path, "scheduler:\n  addrs:\n    - '127.0.0.1:1'\n")
-            .await
-            .unwrap();
-
-        let local = new_local(path);
-        assert!(local.refresh().await.is_err());
-    }
-
-    #[tokio::test]
-    async fn refresh_should_prefer_static_scheduler_addrs_over_addr() {
-        let health_addr = spawn_health_server().await;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynconfig.yaml");
-        tokio::fs::write(
-            &path,
-            format!("scheduler:\n  addr: 'localhost:1'\n  addrs:\n    - '{health_addr}'\n"),
-        )
-        .await
-        .unwrap();
-
-        let local = new_local(path);
-        let data = local.refresh().await.unwrap();
-        assert_eq!(data.available_schedulers.len(), 1);
-        assert_eq!(data.available_schedulers[0].ip, "127.0.0.1");
-        assert_eq!(data.available_schedulers[0].port, health_addr.port() as i32);
-    }
-
-    #[tokio::test]
-    async fn refresh_should_fail_when_static_scheduler_addr_is_invalid() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynconfig.yaml");
-        tokio::fs::write(
-            &path,
-            r#"
-scheduler:
-  addrs:
-    - '192.168.1.10'
-"#,
-        )
-        .await
-        .unwrap();
-
-        let local = new_local(path);
-        assert!(local.refresh().await.is_err());
-    }
-
-    #[tokio::test]
-    async fn refresh_should_fail_when_file_not_found() {
-        let dir = tempfile::tempdir().unwrap();
-        let local = new_local(dir.path().join("dynconfig.yaml"));
-        assert!(local.refresh().await.is_err());
-    }
-
-    #[tokio::test]
-    async fn refresh_should_fail_when_scheduler_addr_is_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dynconfig.yaml");
-        tokio::fs::write(&path, "scheduler:\n  addr: ''")
-            .await
-            .unwrap();
-
-        let local = new_local(path);
-        assert!(local.refresh().await.is_err());
+        assert_eq!(
+            schedulers,
+            vec![
+                ("127.0.0.1", 8002),
+                ("127.0.0.1", 8003),
+                ("127.0.0.2", 8002),
+                ("::1", 8002),
+            ]
+        );
     }
 }

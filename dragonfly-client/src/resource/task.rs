@@ -14,16 +14,19 @@
  * limitations under the License.
  */
 
-use crate::grpc::{scheduler::SchedulerClient, REQUEST_TIMEOUT};
+use crate::grpc::{
+    dfdaemon_upload::DfdaemonUploadClient, scheduler::SchedulerClient, PAGE_SIZE, REQUEST_TIMEOUT,
+};
 use crate::resource::parent_selector::ParentSelector;
 use dragonfly_api::common::v2::{
-    Download, Hdfs, HuggingFace, ModelScope, ObjectStorage, Peer, Piece, Task as CommonTask,
-    TrafficType,
+    Download, Hdfs, HuggingFace, ModelScope, ObjectStorage, OpenCsg, Peer, Piece, SchedulingPolicy,
+    Task as CommonTask, TrafficType,
 };
 use dragonfly_api::dfdaemon::{
     self,
     v2::{
-        download_task_response, DownloadTaskResponse, ListLocalTasksResponse, StatLocalTaskResponse,
+        download_task_response, DeleteImageResponse, DownloadTaskResponse, ListLocalTasksResponse,
+        StatLocalTaskRequest, StatLocalTaskResponse,
     },
 };
 use dragonfly_api::errordetails::v2::{Backend, Unknown};
@@ -33,8 +36,8 @@ use dragonfly_api::scheduler::v2::{
     DownloadPeerBackToSourceFinishedRequest, DownloadPeerBackToSourceStartedRequest,
     DownloadPeerFailedRequest, DownloadPeerFinishedRequest, DownloadPeerStartedRequest,
     DownloadPieceBackToSourceFailedRequest, DownloadPieceBackToSourceFinishedRequest,
-    DownloadPieceFailedRequest, DownloadPieceFinishedRequest, RegisterPeerRequest,
-    ReschedulePeerRequest, StatTaskRequest,
+    DownloadPieceFailedRequest, DownloadPieceFinishedRequest, ListPeersRequest,
+    RegisterPeerRequest, ReschedulePeerRequest, StatTaskRequest,
 };
 use dragonfly_client_backend::{BackendFactory, StatRequest};
 use dragonfly_client_config::dfdaemon::Config;
@@ -49,13 +52,16 @@ use dragonfly_client_metric::{
 use dragonfly_client_storage::{metadata, Storage};
 use dragonfly_client_util::{
     http::{hashmap_to_headermap, headermap_to_hashmap},
-    id_generator::IDGenerator,
+    id_generator::{IDGenerator, ImageIDParameter},
+    net::format_url,
     shutdown,
 };
 use futures::future::select_all;
 use leaky_bucket::RateLimiter;
 use reqwest::header::HeaderMap;
+use std::net::IpAddr;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
@@ -64,7 +70,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{
     mpsc::{self, Sender},
-    Mutex, Notify, Semaphore,
+    Mutex, Notify, OwnedSemaphorePermit, Semaphore,
 };
 use tokio::task::JoinSet;
 use tokio::time::{self, MissedTickBehavior};
@@ -202,6 +208,17 @@ impl Task {
         id: &str,
         request: Download,
     ) -> ClientResult<metadata::Task> {
+        // Create the task by image before preparing the task, so deleting other images
+        // retains the task.
+        if let Some(image) = &request.image {
+            let image_id = self
+                .id_generator
+                .image_id(ImageIDParameter::ReferenceBased(image.reference.clone()))?;
+            self.storage
+                .create_task_by_image(&image_id, id, image)
+                .await?;
+        }
+
         let (task, reused) = self.storage.prepare_download_task(id)?;
         if reused {
             // Attempt to create a hard link from the task file to the output path.
@@ -261,6 +278,7 @@ impl Task {
                 hdfs: request.hdfs,
                 hugging_face: request.hugging_face,
                 model_scope: request.model_scope,
+                open_csg: request.open_csg,
             })
             .await
             .inspect_err(|_err| {
@@ -271,43 +289,72 @@ impl Task {
                 );
             })?;
 
-        // Check if the status code is success.
-        if !response.success {
+        let (content_length, piece_length, response_header) = if response.success {
+            // Collect the backend request finished metrics.
+            collect_backend_request_finished_metrics(
+                backend.scheme().as_str(),
+                http::Method::HEAD.as_str(),
+                start_time.elapsed(),
+            );
+
+            let content_length = match response.content_length {
+                Some(content_length) => content_length,
+                None => return Err(Error::InvalidContentLength),
+            };
+
+            let piece_length =
+                match request.piece_length {
+                    Some(piece_length) => self.piece.calculate_piece_length(
+                        piece::PieceLengthStrategy::FixedPieceLength(piece_length),
+                    ),
+                    None => self.piece.calculate_piece_length(
+                        piece::PieceLengthStrategy::OptimizeByFileLength(content_length),
+                    ),
+                };
+
+            (content_length, piece_length, response.http_header)
+        } else {
             // Collect the backend request failure metrics.
             collect_backend_request_failure_metrics(
                 backend.scheme().as_str(),
                 http::Method::HEAD.as_str(),
             );
 
-            return Err(Error::BackendError(Box::new(BackendError {
+            let err = Error::BackendError(Box::new(BackendError {
                 message: response.error_message.unwrap_or_default(),
                 status_code: response.http_status_code,
                 header: response.http_header,
-            })));
-        }
+            }));
 
-        // Collect the backend request finished metrics.
-        collect_backend_request_finished_metrics(
-            backend.scheme().as_str(),
-            http::Method::HEAD.as_str(),
-            start_time.elapsed(),
-        );
-
-        let content_length = match response.content_length {
-            Some(content_length) => content_length,
-            None => return Err(Error::InvalidContentLength),
-        };
-
-        let piece_length = match request.piece_length {
-            Some(piece_length) => self
-                .piece
-                .calculate_piece_length(piece::PieceLengthStrategy::FixedPieceLength(piece_length)),
-            None => {
-                self.piece
-                    .calculate_piece_length(piece::PieceLengthStrategy::OptimizeByFileLength(
-                        content_length,
-                    ))
+            // If the source responds with a non-server error, return the error directly.
+            if response
+                .http_status_code
+                .is_some_and(|code| !code.is_server_error())
+            {
+                return Err(err);
             }
+
+            // If the source can not be connected or responds with a server error, stat
+            // the task from the parents.
+            info!("source is unavailable, stat task from parents");
+            let Ok(metadata::Task {
+                content_length: Some(content_length),
+                piece_length: Some(piece_length),
+                response_header,
+                ..
+            }) = self
+                .stat_from_parents(id)
+                .await
+                .inspect_err(|err| warn!("stat task from parents failed: {}", err))
+            else {
+                return Err(err);
+            };
+
+            (
+                content_length,
+                piece_length,
+                Some(hashmap_to_headermap(&response_header)?),
+            )
         };
 
         // If the task is not finished, check if the storage has enough space to
@@ -320,7 +367,7 @@ impl Task {
 
         let task = self
             .storage
-            .download_task_started(id, piece_length, content_length, response.http_header)
+            .download_task_started(id, piece_length, content_length, response_header)
             .await;
 
         // Attempt to create a hard link from the task file to the output path.
@@ -380,6 +427,32 @@ impl Task {
     #[instrument(skip_all)]
     pub async fn copy_task(&self, id: &str, to: &Path) -> ClientResult<()> {
         self.storage.copy_task(id, to).await
+    }
+
+    /// Returns whether the download should bypass the scheduler and download the
+    /// pieces from the source directly. It returns true only if all of the
+    /// following conditions are met:
+    ///
+    /// 1. The scheduling policy is AUTO, which decides by the size heuristic below.
+    ///    If the policy is ALWAYS, the download always goes through the scheduler,
+    ///    so that the peer announces the task to the scheduler and other peers can
+    ///    discover it as a parent.
+    /// 2. The back-to-source download is allowed, since bypassing the scheduler
+    ///    downloads from the source directly.
+    /// 3. The task is small enough that the scheduling overhead outweighs the
+    ///    transfer: the requested range length or the content length is less than
+    ///    or equal to 16MiB.
+    fn should_bypass_scheduler(&self, request: &Download, content_length: u64) -> bool {
+        // The maximum content length or range length of the download that bypasses
+        // the scheduler and downloads from the source directly.
+        const MAX_BYPASS_LENGTH: u64 = 16 * 1024 * 1024;
+
+        request.scheduling_policy() == SchedulingPolicy::Auto
+            && !request.disable_back_to_source
+            && (request
+                .range
+                .is_some_and(|range| range.length <= MAX_BYPASS_LENGTH)
+                || content_length <= MAX_BYPASS_LENGTH)
     }
 
     /// Downloads a task.
@@ -556,14 +629,9 @@ impl Task {
             interested_pieces
         };
 
-        // If the range length is less than or equal to the min piece
-        // length, download the pieces from the source directly.
-        if !request.disable_back_to_source
-            && (request
-                .range
-                .is_some_and(|range| range.length <= super::piece::MIN_PIECE_LENGTH)
-                || content_length <= super::piece::MIN_PIECE_LENGTH)
-        {
+        // Download the pieces from the source directly, skipping the scheduler,
+        // if the task is small enough and the scheduling policy allows it.
+        if self.should_bypass_scheduler(&request, content_length) {
             debug!("peer downloads the range task from source directly, skipping the scheduler");
 
             if let Err(err) = self
@@ -1411,6 +1479,7 @@ impl Task {
                 need_piece_content: bool,
                 protocol: String,
                 parent_selector: Arc<ParentSelector>,
+                permit: OwnedSemaphorePermit,
             ) -> ClientResult<metadata::Piece> {
                 let piece_id = piece_manager.id(task_id.as_str(), number);
                 let mut collected_parents = parents;
@@ -1448,6 +1517,34 @@ impl Task {
                             collected_parents
                                 .retain(|collected_parent| collected_parent.id != parent.id);
                             if collected_parents.is_empty() {
+                                // Report the failed piece right away, so the scheduler learns it while
+                                // the other pieces are still downloading.
+                                in_stream_tx
+                                    .send_timeout(
+                                        AnnouncePeerRequest {
+                                            host_id: host_id.to_string(),
+                                            task_id: task_id.to_string(),
+                                            peer_id: peer_id.to_string(),
+                                            request: Some(
+                                                announce_peer_request::Request::DownloadPieceFailedRequest(
+                                                    DownloadPieceFailedRequest {
+                                                        piece_number: Some(number),
+                                                        parent_id: parent.id.clone(),
+                                                        temporary: true,
+                                                    },
+                                                ),
+                                            ),
+                                        },
+                                        REQUEST_TIMEOUT,
+                                    )
+                                    .await
+                                    .unwrap_or_else(|err| {
+                                        error!(
+                                            "send DownloadPieceFailedRequest for piece {} failed: {:?}",
+                                            piece_id, err
+                                        )
+                                    });
+
                                 return Err(Error::DownloadFromParentFailed(
                                     DownloadFromParentFailed {
                                         piece_number: number,
@@ -1458,6 +1555,12 @@ impl Task {
                         }
                     }
                 };
+
+                // Release the permit once the piece is written, so a slow scheduler does not stall
+                // the other pieces. Keep it while the piece content is held in memory.
+                if !need_piece_content {
+                    drop(permit);
+                }
 
                 // Construct the piece.
                 let piece = Piece {
@@ -1600,7 +1703,6 @@ impl Task {
                     let permit = semaphore.clone().acquire_owned().await.unwrap();
                     join_set.spawn(
                         async move {
-                            let _permit = permit;
                             download_from_parent(
                                 task_id,
                                 host_id,
@@ -1619,6 +1721,7 @@ impl Task {
                                 need_piece_content,
                                 protocol,
                                 parent_selector,
+                                permit,
                             )
                             .await
                         }
@@ -1664,39 +1767,9 @@ impl Task {
         {
             match message {
                 Ok(_) => {}
-                Err(Error::DownloadFromParentFailed(err)) => {
-                    let (piece_number, parent_id) = (err.piece_number, err.parent_id);
-
-                    // Send the download piece failed request.
-                    in_stream_tx
-                        .send_timeout(
-                            AnnouncePeerRequest {
-                                host_id: host_id.to_string(),
-                                task_id: task_id.to_string(),
-                                peer_id: peer_id.to_string(),
-                                request: Some(
-                                    announce_peer_request::Request::DownloadPieceFailedRequest(
-                                        DownloadPieceFailedRequest {
-                                            piece_number: Some(err.piece_number),
-                                            parent_id,
-                                            temporary: true,
-                                        },
-                                    ),
-                                ),
-                            },
-                            REQUEST_TIMEOUT,
-                        )
-                        .await
-                        .unwrap_or_else(|err| {
-                            error!(
-                                "send DownloadPieceFailedRequest for piece {} failed: {:?}",
-                                self.piece.id(task_id, piece_number),
-                                err
-                            )
-                        });
-
-                    // If the download failed from the parent, continue to download the next
-                    // piece and ignore the error.
+                Err(Error::DownloadFromParentFailed(_)) => {
+                    // The failed piece is reported to the scheduler when it fails, continue to
+                    // download the next piece.
                     continue;
                 }
                 Err(Error::SendTimeout) => {
@@ -1755,8 +1828,11 @@ impl Task {
         // Download the piece from the local.
         let mut join_set = JoinSet::new();
         let semaphore = Arc::new(Semaphore::new(
-            self.config.download.concurrent_piece_count as usize,
+            self.config.download.back_to_source_concurrent_piece_count as usize,
         ));
+
+        // Initialize the interrupt. If a piece fails, stop dispatching the remaining pieces.
+        let interrupt = Arc::new(AtomicBool::new(false));
         for interested_piece in interested_pieces {
             async fn download_from_source(
                 task_id: String,
@@ -1776,6 +1852,8 @@ impl Task {
                 hdfs: Option<Hdfs>,
                 hugging_face: Option<HuggingFace>,
                 model_scope: Option<ModelScope>,
+                open_csg: Option<OpenCsg>,
+                permit: OwnedSemaphorePermit,
             ) -> ClientResult<metadata::Piece> {
                 let piece_id = piece_manager.id(task_id.as_str(), number);
                 debug!("start to download piece {} from source", piece_id);
@@ -1794,8 +1872,15 @@ impl Task {
                         hdfs,
                         hugging_face,
                         model_scope,
+                        open_csg,
                     )
                     .await?;
+
+                // Release the permit once the piece is written, so a slow scheduler does not stall
+                // the other pieces. Keep it while the piece content is held in memory.
+                if !need_piece_content {
+                    drop(permit);
+                }
 
                 // Construct the piece.
                 let piece = Piece {
@@ -1919,10 +2004,16 @@ impl Task {
             let hdfs = request.hdfs.clone();
             let hugging_face = request.hugging_face.clone();
             let model_scope = request.model_scope.clone();
+            let open_csg = request.open_csg.clone();
             let permit = semaphore.clone().acquire_owned().await.unwrap();
+            if interrupt.load(Ordering::SeqCst) {
+                debug!("interrupt dispatching the pieces");
+                break;
+            }
+
+            let interrupt = interrupt.clone();
             join_set.spawn(
                 async move {
-                    let _permit = permit;
                     download_from_source(
                         task_id,
                         host_id,
@@ -1941,8 +2032,11 @@ impl Task {
                         hdfs,
                         hugging_face,
                         model_scope,
+                        open_csg,
+                        permit,
                     )
                     .await
+                    .inspect_err(|_| interrupt.store(true, Ordering::SeqCst))
                 }
                 .in_current_span(),
             );
@@ -2324,8 +2418,11 @@ impl Task {
         // Download the pieces.
         let mut join_set = JoinSet::new();
         let semaphore = Arc::new(Semaphore::new(
-            self.config.download.concurrent_piece_count as usize,
+            self.config.download.back_to_source_concurrent_piece_count as usize,
         ));
+
+        // Initialize the interrupt. If a piece fails, stop dispatching the remaining pieces.
+        let interrupt = Arc::new(AtomicBool::new(false));
         for interested_piece in interested_pieces.clone() {
             async fn download_from_source(
                 task_id: String,
@@ -2344,6 +2441,7 @@ impl Task {
                 hdfs: Option<Hdfs>,
                 hugging_face: Option<HuggingFace>,
                 model_scope: Option<ModelScope>,
+                open_csg: Option<OpenCsg>,
             ) -> ClientResult<metadata::Piece> {
                 let piece_id = piece_manager.id(task_id.as_str(), number);
                 debug!("start to download piece {} from source", piece_id);
@@ -2362,6 +2460,7 @@ impl Task {
                         hdfs,
                         hugging_face,
                         model_scope,
+                        open_csg,
                     )
                     .await?;
 
@@ -2465,7 +2564,14 @@ impl Task {
             let hdfs = request.hdfs.clone();
             let hugging_face = request.hugging_face.clone();
             let model_scope = request.model_scope.clone();
+            let open_csg = request.open_csg.clone();
             let permit = semaphore.clone().acquire_owned().await.unwrap();
+            if interrupt.load(Ordering::SeqCst) {
+                debug!("interrupt dispatching the pieces");
+                break;
+            }
+
+            let interrupt = interrupt.clone();
             join_set.spawn(
                 async move {
                     let _permit = permit;
@@ -2486,8 +2592,10 @@ impl Task {
                         hdfs,
                         hugging_face,
                         model_scope,
+                        open_csg,
                     )
                     .await
+                    .inspect_err(|_| interrupt.store(true, Ordering::SeqCst))
                 }
                 .in_current_span(),
             );
@@ -2565,6 +2673,69 @@ impl Task {
         })
     }
 
+    /// Returns the task metadata from the parents that have downloaded the task, which are
+    /// listed by the scheduler without registering a peer.
+    #[instrument(skip_all)]
+    pub async fn stat_from_parents(&self, task_id: &str) -> ClientResult<metadata::Task> {
+        // List the parents from the scheduler, only the first page is used.
+        let response = self
+            .scheduler_client
+            .list_peers(ListPeersRequest {
+                task_id: Some(task_id.to_string()),
+                page_size: Some(PAGE_SIZE),
+                page_token: None,
+            })
+            .await?;
+
+        // Stat the task from the parents in order, until one of them has the content
+        // length and the piece length.
+        let parent_hosts = response.peers.into_iter().filter_map(|parent| parent.host);
+        for parent_host in parent_hosts {
+            let dfdaemon_upload_client = match DfdaemonUploadClient::new(
+                self.config.clone(),
+                format_url(
+                    self.config.upload.client.scheme(),
+                    IpAddr::from_str(&parent_host.ip)?,
+                    parent_host.port as u16,
+                ),
+                false,
+            )
+            .await
+            {
+                Ok(client) => client,
+                Err(err) => {
+                    error!("failed to connect to parent {}: {}", parent_host.id, err);
+                    continue;
+                }
+            };
+
+            match dfdaemon_upload_client
+                .stat_local_task(StatLocalTaskRequest {
+                    task_id: task_id.to_string(),
+                    remote_ip: self.config.host.ip.map(|ip| ip.to_string()),
+                })
+                .await
+            {
+                Ok(response)
+                    if response.content_length.is_some() && response.piece_length.is_some() =>
+                {
+                    info!("stat task from parent {}", parent_host.id);
+                    return Ok(metadata::Task {
+                        id: response.task_id,
+                        piece_length: response.piece_length,
+                        content_length: response.content_length,
+                        response_header: response.response_header,
+                        ..Default::default()
+                    });
+                }
+                Ok(_) => warn!("parent {} does not know the content length", parent_host.id),
+                Err(err) => warn!("stat task from parent {} failed: {}", parent_host.id, err),
+            }
+        }
+
+        Err(Error::TaskNotFound(task_id.to_string()))
+    }
+
     /// Returns the tasks from local storage.
     #[instrument(skip_all)]
     pub async fn list_local(&self) -> ClientResult<ListLocalTasksResponse> {
@@ -2631,6 +2802,53 @@ impl Task {
         }
     }
 
+    /// Deletes the tasks of the image which are not referenced by other images, and
+    /// deletes the peers of the deleted tasks from the scheduler in the background. All
+    /// the platforms of the image are deleted if the platform is none.
+    #[instrument(skip_all)]
+    pub async fn delete_image(
+        &self,
+        image_id: &str,
+        platform: Option<&str>,
+        host_id: &str,
+    ) -> ClientResult<DeleteImageResponse> {
+        let (deleted_task_ids, retained_task_ids) =
+            self.storage.delete_image(image_id, platform).await?;
+
+        // Spawn to delete the peers from the scheduler, so the unavailable scheduler does
+        // not block the deletion, and the failure does not fail the deletion like the
+        // garbage collector.
+        let scheduler_client = self.scheduler_client.clone();
+        let host_id = host_id.to_string();
+        let task_ids = deleted_task_ids.clone();
+        tokio::spawn(
+            async move {
+                for task_id in task_ids {
+                    scheduler_client
+                        .delete_task(DeleteTaskRequest {
+                            host_id: host_id.clone(),
+                            task_id: task_id.clone(),
+                        })
+                        .await
+                        .unwrap_or_else(|err| {
+                            error!("delete task {} from scheduler failed: {}", task_id, err);
+                        });
+                }
+            }
+            .in_current_span(),
+        );
+
+        info!(
+            "delete image {} {:?}, deleted tasks: {:?}, retained tasks: {:?}",
+            image_id, platform, deleted_task_ids, retained_task_ids
+        );
+
+        Ok(DeleteImageResponse {
+            deleted_task_ids,
+            retained_task_ids,
+        })
+    }
+
     /// Delete a local task and reclaim local storage.
     #[instrument(skip_all)]
     pub async fn delete_local(&self, task_id: &str) -> ClientResult<()> {
@@ -2655,7 +2873,6 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use tempfile::tempdir;
 
     #[test]
@@ -2695,22 +2912,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_delete_task_not_found() {
+    async fn delete_task_removes_the_task_from_storage() {
         let temp_dir = tempdir().unwrap();
         let log_dir = temp_dir.path().join("log");
         std::fs::create_dir_all(&log_dir).unwrap();
 
-        let config = Config::default();
-        let config = Arc::new(config);
-
-        let storage = Storage::new(config.clone(), temp_dir.path(), log_dir)
-            .await
-            .unwrap();
-        let storage = Arc::new(storage);
+        let config = Arc::new(Config::default());
+        let storage = Arc::new(
+            Storage::new(config.clone(), temp_dir.path(), log_dir)
+                .await
+                .unwrap(),
+        );
 
         let task_id = "non-existent-task-id";
         let task = storage.get_task(task_id).unwrap();
-        assert!(task.is_none(), "non-existent tasks should return None");
+        assert!(task.is_none());
 
         let task_id = "test-task-id";
         storage
@@ -2719,10 +2935,10 @@ mod tests {
             .unwrap();
 
         let task = storage.get_task(task_id).unwrap();
-        assert!(task.is_some(), "task should exist");
+        assert!(task.is_some());
 
         storage.delete_task(task_id).await;
         let task = storage.get_task(task_id).unwrap();
-        assert!(task.is_none(), "task should be deleted");
+        assert!(task.is_none());
     }
 }

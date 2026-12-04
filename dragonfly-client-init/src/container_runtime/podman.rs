@@ -19,6 +19,7 @@ use dragonfly_client_core::{
     error::{ErrorType, OrErr},
     Error, Result,
 };
+use dragonfly_client_util::fs::write_if_changed;
 use tokio::{self, fs};
 use toml_edit::{value, Array, ArrayOfTables, Item, Table, Value};
 use tracing::{info, instrument};
@@ -47,9 +48,10 @@ impl Podman {
     }
 
     /// Runs the podman runtime to initialize
-    /// runtime environment for the dfdaemon.
+    /// runtime environment for the dfdaemon. Returns whether the registries
+    /// configuration was rewritten, in which case the runtime has to be restarted.
     #[instrument(skip_all)]
-    pub async fn run(&self) -> Result<()> {
+    pub async fn run(&self) -> Result<bool> {
         let mut registries_config_table = toml_edit::DocumentMut::new();
         registries_config_table.set_implicit(true);
 
@@ -102,47 +104,30 @@ impl Podman {
             .parent()
             .ok_or(Error::Unknown("invalid config path".to_string()))?;
         fs::create_dir_all(registries_config_dir.as_os_str()).await?;
-        fs::write(
-            self.config.config_path.as_os_str(),
-            registries_config_table.to_string().as_bytes(),
+        write_if_changed(
+            &self.config.config_path,
+            registries_config_table.to_string(),
         )
-        .await?;
-
-        Ok(())
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::NamedTempFile;
 
     #[tokio::test]
-    async fn test_podman_config() {
-        use tempfile::NamedTempFile;
-
-        let podman_config_file = NamedTempFile::new().unwrap();
-        let podman = Podman::new(
-            dfinit::Podman {
-                config_path: podman_config_file.path().to_path_buf(),
-                registries: vec![dfinit::PodmanRegistry {
+    async fn run_writes_registries_conf() {
+        let test_cases = vec![
+            (
+                vec![dfinit::PodmanRegistry {
                     prefix: "registry.example.com".into(),
                     location: "registry.example.com".into(),
                 }],
-                unqualified_search_registries: vec!["registry.example.com".into()],
-            },
-            dfinit::Proxy {
-                addr: "http://127.0.0.1:5000".into(),
-            },
-        );
-        let result = podman.run().await;
-
-        assert!(result.is_ok());
-
-        // get the contents of the file
-        let contents = fs::read_to_string(podman_config_file.path().to_path_buf())
-            .await
-            .unwrap();
-        let expected_contents = r#"unqualified-search-registries = ["registry.example.com"]
+                vec!["registry.example.com".to_string()],
+                "http://127.0.0.1:5000",
+                r#"unqualified-search-registries = ["registry.example.com"]
 
 [[registry]]
 prefix = "registry.example.com"
@@ -151,13 +136,95 @@ location = "registry.example.com"
 [[registry.mirror]]
 insecure = true
 location = "127.0.0.1:5000"
-"#;
-        // assert that the contents of the file are as expected
-        assert_eq!(contents, expected_contents);
+"#,
+            ),
+            (
+                vec![
+                    dfinit::PodmanRegistry {
+                        prefix: "registry.example.com".into(),
+                        location: "registry.example.com".into(),
+                    },
+                    dfinit::PodmanRegistry {
+                        prefix: "docker.io".into(),
+                        location: "registry-1.docker.io".into(),
+                    },
+                ],
+                vec!["registry.example.com".to_string(), "docker.io".to_string()],
+                "https://proxy.example.com",
+                r#"unqualified-search-registries = ["registry.example.com", "docker.io"]
 
-        // clean up
-        fs::remove_file(podman_config_file.path().to_path_buf())
-            .await
-            .unwrap();
+[[registry]]
+prefix = "registry.example.com"
+location = "registry.example.com"
+
+[[registry.mirror]]
+insecure = true
+location = "proxy.example.com:443"
+
+[[registry]]
+prefix = "docker.io"
+location = "registry-1.docker.io"
+
+[[registry.mirror]]
+insecure = true
+location = "proxy.example.com:443"
+"#,
+            ),
+            (
+                vec![],
+                vec![],
+                "http://127.0.0.1:5000",
+                "unqualified-search-registries = []\n",
+            ),
+        ];
+
+        for (registries, unqualified_search_registries, proxy_addr, expected) in test_cases {
+            let config_file = NamedTempFile::new().unwrap();
+            let result = Podman::new(
+                dfinit::Podman {
+                    config_path: config_file.path().to_path_buf(),
+                    registries,
+                    unqualified_search_registries,
+                },
+                dfinit::Proxy {
+                    addr: proxy_addr.into(),
+                },
+            )
+            .run()
+            .await;
+            assert!(result.is_ok());
+
+            let contents = fs::read_to_string(config_file.path()).await.unwrap();
+            assert_eq!(contents, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_fails_on_invalid_proxy_addr() {
+        let test_cases = vec![
+            (
+                "127.0.0.1:5000",
+                "ParseError cause: relative URL without a base",
+            ),
+            ("unix:/var/run/dfdaemon.sock", "unknown host not found"),
+            ("dfdaemon://127.0.0.1", "unknown port not found"),
+        ];
+
+        for (proxy_addr, expected) in test_cases {
+            let config_file = NamedTempFile::new().unwrap();
+            let result = Podman::new(
+                dfinit::Podman {
+                    config_path: config_file.path().to_path_buf(),
+                    registries: vec![],
+                    unqualified_search_registries: vec![],
+                },
+                dfinit::Proxy {
+                    addr: proxy_addr.into(),
+                },
+            )
+            .run()
+            .await;
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
     }
 }

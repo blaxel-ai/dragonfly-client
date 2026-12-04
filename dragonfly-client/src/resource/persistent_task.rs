@@ -18,7 +18,7 @@ use crate::grpc::{scheduler::SchedulerClient, REQUEST_TIMEOUT};
 use crate::resource::parent_selector::PersistentParentSelector;
 use chrono::DateTime;
 use dragonfly_api::common::v2::{
-    Hdfs, HuggingFace, ModelScope, ObjectStorage, PersistentPeer,
+    Hdfs, HuggingFace, ModelScope, ObjectStorage, OpenCsg, PersistentPeer,
     PersistentTask as CommonPersistentTask, Piece, TrafficType,
 };
 use dragonfly_api::dfdaemon::{
@@ -586,6 +586,7 @@ impl PersistentTask {
                 hdfs: None,
                 hugging_face: None,
                 model_scope: None,
+                open_csg: None,
             })
             .await
             .inspect_err(|err| {
@@ -2342,7 +2343,7 @@ impl PersistentTask {
         // Download the piece from the local.
         let mut join_set = JoinSet::new();
         let semaphore = Arc::new(Semaphore::new(
-            self.config.download.concurrent_piece_count as usize,
+            self.config.download.back_to_source_concurrent_piece_count as usize,
         ));
         for interested_piece in interested_pieces {
             async fn download_from_source(
@@ -2362,6 +2363,7 @@ impl PersistentTask {
                 hdfs: Option<Hdfs>,
                 hugging_face: Option<HuggingFace>,
                 model_scope: Option<ModelScope>,
+                open_csg: Option<OpenCsg>,
             ) -> ClientResult<metadata::Piece> {
                 let piece_id = piece_manager.id(task_id.as_str(), number);
                 debug!("start to download piece {} from source", piece_id);
@@ -2379,6 +2381,7 @@ impl PersistentTask {
                         hdfs,
                         hugging_face,
                         model_scope,
+                        open_csg,
                     )
                     .await?;
 
@@ -2522,6 +2525,7 @@ impl PersistentTask {
                         download_progress_tx,
                         in_stream_tx,
                         object_storage,
+                        None,
                         None,
                         None,
                         None,
@@ -2787,7 +2791,7 @@ impl PersistentTask {
         // Download the pieces.
         let mut join_set = JoinSet::new();
         let semaphore = Arc::new(Semaphore::new(
-            self.config.download.concurrent_piece_count as usize,
+            self.config.download.back_to_source_concurrent_piece_count as usize,
         ));
         for interested_piece in interested_pieces.clone() {
             async fn download_from_source(
@@ -2806,6 +2810,7 @@ impl PersistentTask {
                 hdfs: Option<Hdfs>,
                 hugging_face: Option<HuggingFace>,
                 model_scope: Option<ModelScope>,
+                open_csg: Option<OpenCsg>,
             ) -> ClientResult<metadata::Piece> {
                 let piece_id = piece_manager.id(task_id.as_str(), number);
                 debug!("start to download piece {} from source", piece_id);
@@ -2823,6 +2828,7 @@ impl PersistentTask {
                         hdfs,
                         hugging_face,
                         model_scope,
+                        open_csg,
                     )
                     .await?;
 
@@ -2946,6 +2952,7 @@ impl PersistentTask {
                         None,
                         None,
                         None,
+                        None,
                     )
                     .await
                 }
@@ -3011,6 +3018,7 @@ impl PersistentTask {
                 hdfs: None,
                 hugging_face: None,
                 model_scope: None,
+                open_csg: None,
             })
             .await
             .inspect_err(|err| {
@@ -3038,6 +3046,7 @@ impl PersistentTask {
                 hdfs: None,
                 hugging_face: None,
                 model_scope: None,
+                open_csg: None,
             })
             .await
             .inspect_err(|err| {

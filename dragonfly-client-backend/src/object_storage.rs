@@ -69,7 +69,8 @@ use dragonfly_client_core::error::BackendError;
 use dragonfly_client_core::{Error as ClientError, Result as ClientResult};
 use dragonfly_client_util::tls::NoVerifier;
 use futures::StreamExt;
-use opendal::{layers::HttpClientLayer, layers::TimeoutLayer, raw::HttpClient, Operator};
+use opendal::{layers::TimeoutLayer, HttpTransporter, OperationContext, Operator};
+use opendal_http_transport_reqwest::ReqwestTransport;
 use percent_encoding::percent_decode_str;
 use std::fmt;
 use std::result::Result;
@@ -367,9 +368,11 @@ impl ObjectStorage {
         };
 
         Ok(Operator::new(builder)?
-            .finish()
             .layer(TimeoutLayer::new().with_timeout(timeout))
-            .layer(HttpClientLayer::new(HttpClient::with(http_client))))
+            .with_context(
+                OperationContext::new()
+                    .with_http_transport(HttpTransporter::new(ReqwestTransport::new(http_client))),
+            ))
     }
 
     /// GCS operator initializes the GCS operator with the parsed URL and object storage.
@@ -407,9 +410,11 @@ impl ObjectStorage {
         };
 
         Ok(Operator::new(builder)?
-            .finish()
             .layer(TimeoutLayer::new().with_timeout(timeout))
-            .layer(HttpClientLayer::new(HttpClient::with(http_client))))
+            .with_context(
+                OperationContext::new()
+                    .with_http_transport(HttpTransporter::new(ReqwestTransport::new(http_client))),
+            ))
     }
 
     /// ABS operator initializes the ABS operator with the parsed URL and object storage.
@@ -451,9 +456,11 @@ impl ObjectStorage {
         };
 
         Ok(Operator::new(builder)?
-            .finish()
             .layer(TimeoutLayer::new().with_timeout(timeout))
-            .layer(HttpClientLayer::new(HttpClient::with(http_client))))
+            .with_context(
+                OperationContext::new()
+                    .with_http_transport(HttpTransporter::new(ReqwestTransport::new(http_client))),
+            ))
     }
 
     /// OSS operator initializes the OSS operator with the parsed URL and object storage.
@@ -506,9 +513,11 @@ impl ObjectStorage {
         };
 
         Ok(Operator::new(builder)?
-            .finish()
             .layer(TimeoutLayer::new().with_timeout(timeout))
-            .layer(HttpClientLayer::new(HttpClient::with(http_client))))
+            .with_context(
+                OperationContext::new()
+                    .with_http_transport(HttpTransporter::new(ReqwestTransport::new(http_client))),
+            ))
     }
 
     /// OBS operator initializes the OBS operator with the parsed URL and object storage.
@@ -550,9 +559,11 @@ impl ObjectStorage {
         };
 
         Ok(Operator::new(builder)?
-            .finish()
             .layer(TimeoutLayer::new().with_timeout(timeout))
-            .layer(HttpClientLayer::new(HttpClient::with(http_client))))
+            .with_context(
+                OperationContext::new()
+                    .with_http_transport(HttpTransporter::new(ReqwestTransport::new(http_client))),
+            ))
     }
 
     /// COS operator initializes the COS operator with the parsed URL and object storage.
@@ -594,9 +605,11 @@ impl ObjectStorage {
         };
 
         Ok(Operator::new(builder)?
-            .finish()
             .layer(TimeoutLayer::new().with_timeout(timeout))
-            .layer(HttpClientLayer::new(HttpClient::with(http_client))))
+            .with_context(
+                OperationContext::new()
+                    .with_http_transport(HttpTransporter::new(ReqwestTransport::new(http_client))),
+            ))
     }
 }
 
@@ -812,11 +825,10 @@ impl crate::Backend for ObjectStorage {
             })?;
 
         // Initialize the fs operator to read the local file.
-        let fs_operator = Operator::new(opendal::services::Fs::default().root("/"))
-            .inspect_err(|err| {
+        let fs_operator =
+            Operator::new(opendal::services::Fs::default().root("/")).inspect_err(|err| {
                 error!("initialize fs operator failed: {}", err);
-            })?
-            .finish();
+            })?;
 
         let fs_reader = fs_operator
             .reader_with(&request.path.to_string_lossy())

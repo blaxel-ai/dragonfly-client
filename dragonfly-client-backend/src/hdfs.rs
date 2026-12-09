@@ -100,9 +100,7 @@ impl Hdfs {
             }
         }
 
-        Ok(Operator::new(builder)?
-            .finish()
-            .layer(TimeoutLayer::new().with_timeout(timeout)))
+        Ok(Operator::new(builder)?.layer(TimeoutLayer::new().with_timeout(timeout)))
     }
 }
 

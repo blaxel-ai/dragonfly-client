@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main, release-*]
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: Lint
@@ -25,7 +28,7 @@ jobs:
       - name: Install Protoc
         uses: arduino/setup-protoc@v3
         with:
-          repo-token: ${{ secrets.GH_TOKEN }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

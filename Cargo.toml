@@ -91,6 +91,9 @@ opendal = { version = "0.60", default-features = false, features = [
   "layers-logging",
   "layers-retry",
   "layers-timeout",
+  # opendal 0.60 signs requests through reqsign 4, which needs a crypto provider; opendal's
+  # default features bind RustCrypto, default-features = false drops it.
+  "reqsign-rustcrypto",
   "services-azblob",
   "services-cos",
   "services-fs",

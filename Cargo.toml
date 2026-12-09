@@ -81,6 +81,10 @@ oci-spec = "0.9"
 # next to ring (see the reqwest note below). The other defaults are kept explicitly.
 opendal = { version = "0.60", default-features = false, features = [
   "auto-register-services",
+  # opendal 0.57 always installed SimulateLayer; 0.60 only with this feature. The backends
+  # need it: WebHDFS has no recursive list, and an object-storage prefix without a
+  # marker object has no metadata of its own.
+  "auto-simulate",
   "executors-tokio",
   "http-transport-reqwest-rustls-no-provider",
   "layers-concurrent-limit",
